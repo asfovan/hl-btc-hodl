@@ -1,10 +1,32 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from bot.market_data import MarketSignal
 from bot.state_engine import run_once
 from exchange.hl_account import AccountSnapshot
+
+
+def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: float = 100.0) -> None:
+    """Write a NAKED_LONG state with a live long overlay + resting stop anchor."""
+    state_path = cfg_path.parent / "state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "strategy": {"state": "NAKED_LONG", "naked_entry": naked_entry,
+                             "hedge_entry": 0.0, "hedge_low": 0.0},
+                "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
+                           "long_entry": naked_entry, "short_qty": 0.0, "short_entry": 0.0},
+                "last_bar_ms": 1000,
+                "long_stop_oid": 999,
+                "long_stop_trigger": long_stop_trigger,
+                "long_stop_qty": 1.0,
+                "last_price": naked_entry,
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def _config(tmp_path: Path, *, execution_target: str = "none") -> Path:
@@ -169,6 +191,38 @@ def test_run_once_live_cancels_orphan_long_stop_on_cross_dn_hedge(tmp_path) -> N
     assert "cancel" in methods
     cancel_kwargs = next(kw for name, kw in client.calls if name == "cancel")
     assert cancel_kwargs["oid"] == 999
+
+
+def test_split_above_trigger_is_manual_close_reopens_overlay(tmp_path) -> None:
+    # Long vanished but price (99) is well above the stop trigger (95): a manual/external
+    # close, NOT a naked_stop fill. Must NOT open a short; re-opens the 1x long overlay.
+    cfg = _config(tmp_path)
+    _seed_naked_state(cfg, long_stop_trigger=95.0)
+    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    signal = MarketSignal(bar_open_ms=1000, prev_close=99.0, close=99.0,
+                          prev_ema=100.0, ema=100.0, last_price=99.0)
+
+    out = run_once(str(cfg), client=FakeClient(), account=account, signal=signal, now_ms=2000)
+
+    assert "naked_stop_split" not in out
+    assert "state=NAKED_LONG" in out
+    assert "market_open" in out  # overlay re-open
+    assert "'is_buy': True" in out  # a long buy, not a short
+
+
+def test_split_at_trigger_completes_hedge(tmp_path) -> None:
+    # Long vanished and price (95) is at the trigger: a genuine intrabar naked_stop fill,
+    # so the split completes -> opens the full short hedge.
+    cfg = _config(tmp_path)
+    _seed_naked_state(cfg, long_stop_trigger=95.0)
+    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    signal = MarketSignal(bar_open_ms=1000, prev_close=95.0, close=95.0,
+                          prev_ema=100.0, ema=100.0, last_price=95.0)
+
+    out = run_once(str(cfg), client=FakeClient(), account=account, signal=signal, now_ms=2000)
+
+    assert "naked_stop_split" in out
+    assert "'is_buy': False" in out  # full short hedge opened
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:

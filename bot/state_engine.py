@@ -290,13 +290,30 @@ def run_once(
     action_note = "no_new_bar"
 
     # B-split: a resting long stop fired intrabar; local ledger still has long, live account does not.
-    if split_fired(
+    stop_trigger = state.long_stop_trigger or (
+        state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
+        if state.strategy.naked_entry
+        else 0.0
+    )
+    is_split = split_fired(
         state.strategy,
         state.ledger,
         snapshot.perp_long_qty,
         has_anchor=bool(state.long_stop_oid),
         tol_btc=1e-8,
-    ):
+    )
+    # A real intrabar naked_stop only fires at/below its trigger. If the local long
+    # vanished while price is well above the trigger, it was closed manually/externally
+    # (not by the stop) -> do NOT open a hedge. Clear the stale anchor and fall through
+    # to overlay reconciliation, which re-opens the fixed 1x long.
+    if is_split and stop_trigger > 0.0 and signal.last_price > stop_trigger * 1.005:
+        is_split = False
+        state.long_stop_oid = None
+        state.long_stop_trigger = 0.0
+        state.long_stop_qty = 0.0
+        action_note = "manual_close_reconcile"
+
+    if is_split:
         next_state = replace(state, ledger=replace(state.ledger))
         new_strategy, event = complete_split_hedge(
             next_state.strategy,
