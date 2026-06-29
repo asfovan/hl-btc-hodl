@@ -2,32 +2,344 @@
 from __future__ import annotations
 
 import argparse
+import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from bot.config import load_config
-from bot.reporting import render_state
-from bot.state_store import StateStore
+from bot.execution_plan import (
+    FeeConfig,
+    OrderIntent,
+    complete_split_hedge,
+    execute_transition,
+    long_stop_intent,
+    split_fired,
+)
+from bot.hl_order_router import execute_routes, route_intents
+from bot.market_data import MarketSignal, load_market_signal
+from bot.state_store import BotState, StateStore
+from exchange.hl_account import AccountSnapshot, HyperliquidAccountMonitor
+from exchange.hl_client import HyperliquidHodlClient
+from strategy.models import HEDGE, HOLD, HEDGED, NAKED_LONG, Decision, StrategyParams, StrategyState
+from strategy.state_machine import decide, update_hedge_low
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def _f(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _strategy_params(cfg: dict[str, Any]) -> StrategyParams:
+    strat = cfg.get("strategy", {}) or {}
+    return StrategyParams(
+        tp_pct=_f(strat.get("tp_pct"), 4.0),
+        sl_pct=_f(strat.get("sl_pct"), 3.0),
+        naked_stop_pct=_f(strat.get("naked_stop_pct"), 5.0),
+        long_overlay_mult=_f(strat.get("long_overlay_mult"), 1.0),
+    )
+
+
+def _fees(cfg: dict[str, Any]) -> FeeConfig:
+    execution = cfg.get("execution", {}) or {}
+    return FeeConfig(
+        slip=_f(execution.get("slip"), 0.0005),
+        perp_fee=_f(execution.get("perp_fee"), 0.0005),
+        spot_fee=_f(execution.get("spot_fee"), 0.0010),
+    )
+
+
+def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float) -> BotState:
+    if snapshot.perp_short_qty > 0.0:
+        strategy = StrategyState(
+            state=HEDGED,
+            hedge_entry=snapshot.perp_short_entry,
+            hedge_low=snapshot.perp_short_entry,
+            naked_entry=price,
+        )
+    else:
+        strategy = StrategyState(state=NAKED_LONG, naked_entry=price)
+    state = BotState.fresh()
+    state.strategy = strategy
+    state.ledger.spot_btc = snapshot.spot_btc
+    state.ledger.long_qty = snapshot.perp_long_qty if strategy.state == NAKED_LONG else 0.0
+    state.ledger.long_entry = snapshot.perp_long_entry if strategy.state == NAKED_LONG else 0.0
+    state.ledger.short_qty = snapshot.perp_short_qty if strategy.state == HEDGED else 0.0
+    state.ledger.short_entry = snapshot.perp_short_entry if strategy.state == HEDGED else 0.0
+    state.last_price = price
+    return state
+
+
+def _sync_quantities(state: BotState, snapshot: AccountSnapshot) -> None:
+    state.ledger.spot_btc = snapshot.spot_btc
+    if state.strategy.state == HEDGED:
+        state.ledger.short_qty = snapshot.perp_short_qty
+        state.ledger.short_entry = snapshot.perp_short_entry or state.ledger.short_entry
+        state.ledger.long_qty = 0.0
+        state.ledger.long_entry = 0.0
+    else:
+        state.ledger.long_qty = snapshot.perp_long_qty
+        state.ledger.long_entry = snapshot.perp_long_entry or state.ledger.long_entry
+        state.ledger.short_qty = 0.0
+        state.ledger.short_entry = 0.0
+
+
+def _monitor_warnings(state: BotState, snapshot: AccountSnapshot, *, min_btc: float = 1e-8) -> list[str]:
+    warnings: list[str] = []
+    if snapshot.spot_btc <= min_btc:
+        warnings.append("no_spot_ubtc")
+    if state.strategy.state == HEDGED and snapshot.perp_short_qty <= min_btc:
+        warnings.append("state_hedged_but_no_short")
+    if state.strategy.state == NAKED_LONG and snapshot.perp_short_qty > min_btc:
+        warnings.append("state_naked_but_live_short")
+    if state.strategy.state == HEDGED and snapshot.spot_btc > min_btc and snapshot.perp_short_qty > min_btc:
+        diff = abs(snapshot.spot_btc - snapshot.perp_short_qty) / snapshot.spot_btc
+        if diff > 0.02:
+            warnings.append(f"short_not_equal_spot:{diff:.1%}")
+    if state.strategy.state == NAKED_LONG and snapshot.perp_long_qty > min_btc and snapshot.spot_btc > min_btc:
+        diff = abs(snapshot.spot_btc - snapshot.perp_long_qty) / snapshot.spot_btc
+        if diff > 0.02:
+            warnings.append(f"long_not_equal_spot:{diff:.1%}")
+    return warnings
+
+
+def _guard_routes(routes, cfg: dict[str, Any], *, live: bool) -> None:
+    if not live:
+        return
+    execution = cfg.get("execution", {}) or {}
+    max_order_btc = _f(execution.get("max_order_btc"), 0.001)
+    if max_order_btc <= 0:
+        raise ValueError("execution.max_order_btc must be positive for live execution")
+    for route in routes:
+        qty = _f(route.kwargs.get("sz") or route.kwargs.get("qty_btc_est"))
+        if qty > max_order_btc:
+            raise RuntimeError(f"route {route.method} qty {qty:.8f} BTC exceeds max_order_btc {max_order_btc:.8f}")
+
+
+def _build_runtime(cfg: dict[str, Any], client: Any | None, account: Any | None):
+    if client is None:
+        execution = cfg.get("execution", {}) or {}
+        hl = cfg.get("hyperliquid", {}) or {}
+        client = HyperliquidHodlClient.from_env(
+            execution.get("env_path", "configs/.env.mainnet"),
+            base_url=hl.get("base_url", "https://api.hyperliquid.xyz"),
+            timeout_seconds=int(hl.get("timeout_seconds", 10)),
+        )
+    info = client.exchange.info
+    if account is None:
+        account = HyperliquidAccountMonitor(info, client.account_address)
+    return client, account, info
+
+
+def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool) -> list[dict[str, Any]]:
+    execution = cfg.get("execution", {}) or {}
+    routes = route_intents(
+        event.intents,
+        perp_symbol=execution.get("perp_symbol", "BTC"),
+        spot_symbol=execution.get("spot_symbol", "UBTC/USDC"),
+    )
+    _guard_routes(routes, cfg, live=live)
+    return execute_routes(client, routes, dry_run=not live)
+
+
+def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool) -> list[dict[str, Any]]:
+    strat = cfg.get("strategy", {}) or {}
+    if not strat.get("naked_stop_intrabar", False):
+        return []
+    intent = long_stop_intent(state.strategy, state.ledger, params)
+    existing = list(snapshot.long_stops)
+    if intent is None:
+        if live:
+            symbol = (cfg.get("execution", {}) or {}).get("perp_symbol", "BTC")
+            for stop in existing:
+                client.cancel(symbol, int(stop["oid"]))
+            state.long_stop_oid = None
+            state.long_stop_trigger = 0.0
+            state.long_stop_qty = 0.0
+        return []
+
+    def _matches(stop: dict[str, Any]) -> bool:
+        trigger_ok = abs(_f(stop.get("trigger_px")) - intent.trigger_px) <= max(1.0, intent.trigger_px * 0.002)
+        qty_ok = abs(_f(stop.get("sz")) - intent.qty_btc) <= max(1e-8, intent.qty_btc * 0.01)
+        return trigger_ok and qty_ok
+
+    match = next((s for s in existing if _matches(s)), None)
+    if match is not None:
+        state.long_stop_oid = int(match["oid"])
+        state.long_stop_trigger = _f(match.get("trigger_px"))
+        state.long_stop_qty = _f(match.get("sz"))
+        return []
+
+    event = type("StopEvent", (), {"intents": (intent,)})()
+    audit = _execute_event(event, cfg, client, live=live)
+    if live:
+        response = audit[0].get("response") if audit else {}
+        state.long_stop_oid = int(response.get("orderId"))
+        state.long_stop_trigger = intent.trigger_px
+        state.long_stop_qty = intent.qty_btc
+    return audit
+
+
+def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool) -> list[dict[str, Any]]:
+    execution = cfg.get("execution", {}) or {}
+    if not execution.get("reconcile_overlay", True):
+        return []
+    if state.strategy.state != NAKED_LONG or snapshot.perp_short_qty > 1e-8:
+        return []
+    desired = snapshot.spot_btc * params.long_overlay_mult
+    missing = desired - snapshot.perp_long_qty
+    if desired <= 0.0 or missing <= max(1e-8, desired * 0.01):
+        return []
+    event = type("OverlayEvent", (), {"intents": (OrderIntent("perp_long", "buy", missing),)})()
+    audit = _execute_event(event, cfg, client, live=live)
+    if live:
+        response = audit[0].get("response") if audit else {}
+        filled = _f(response.get("executedQty"), missing)
+        state.ledger.long_qty = snapshot.perp_long_qty + filled
+        state.ledger.long_entry = _f(response.get("avgPrice"), state.ledger.long_entry)
+    return audit
+
+
+def run_once(
+    config_path: str = str(ROOT / "configs" / "config.yaml"),
+    *,
+    execute: bool = False,
+    client: Any | None = None,
+    account: Any | None = None,
+    signal: MarketSignal | None = None,
+    now_ms: int | None = None,
+) -> str:
+    cfg = load_config(config_path)
+    execution = cfg.get("execution", {}) or {}
+    live = bool(execute) and str(execution.get("execution_target", "none")).lower() == "mainnet"
+    params = _strategy_params(cfg)
+    fees = _fees(cfg)
+    client, account, info = _build_runtime(cfg, client, account)
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    if signal is None:
+        strat = cfg.get("strategy", {}) or {}
+        signal = load_market_signal(
+            info,
+            symbol=execution.get("perp_symbol", strat.get("symbol", "BTC")),
+            base_interval=strat.get("base", "15m"),
+            ema_interval=strat.get("ema_timeframe", "1d"),
+            now_ms=now_ms,
+        )
+    snapshot = account.snapshot(symbol=execution.get("perp_symbol", "BTC"), spot_token="UBTC")
+    store_path = execution.get("state_path") or str(ROOT / "data" / "fsm_state.json")
+    store = StateStore(store_path)
+    state = store.load() if Path(store_path).exists() else _fresh_from_snapshot(snapshot, signal.last_price)
+    warnings = _monitor_warnings(state, snapshot)
+    audits: list[dict[str, Any]] = []
+    decision = Decision(HOLD, "no_new_bar")
+    action_note = "no_new_bar"
+
+    # B-split: a resting long stop fired intrabar; local ledger still has long, live account does not.
+    if split_fired(
+        state.strategy,
+        state.ledger,
+        snapshot.perp_long_qty,
+        has_anchor=bool(state.long_stop_oid),
+        tol_btc=1e-8,
+    ):
+        next_state = replace(state, ledger=replace(state.ledger))
+        new_strategy, event = complete_split_hedge(
+            next_state.strategy,
+            next_state.ledger,
+            trigger_px=state.long_stop_trigger or state.strategy.naked_entry * (1.0 - params.naked_stop_frac),
+            proxy_px=signal.last_price,
+            params=params,
+            fees=fees,
+        )
+        next_state.strategy = new_strategy
+        next_state.last_bar_ms = signal.bar_open_ms
+        audits = _execute_event(event, cfg, client, live=live)
+        action_note = event.reason
+        if live:
+            next_state.long_stop_oid = None
+            next_state.long_stop_trigger = 0.0
+            next_state.long_stop_qty = 0.0
+            next_state.last_price = signal.last_price
+            next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            store.save(next_state)
+            state = next_state
+    else:
+        _sync_quantities(state, snapshot)
+        if signal.bar_open_ms > state.last_bar_ms:
+            strategy_for_decision = update_hedge_low(state.strategy, signal.close)
+            decision = decide(
+                strategy_for_decision,
+                close=signal.close,
+                prev_close=signal.prev_close,
+                ema=signal.ema,
+                prev_ema=signal.prev_ema,
+                params=params,
+            )
+            if decision.action != HOLD:
+                next_state = replace(state, strategy=strategy_for_decision, ledger=replace(state.ledger))
+                new_strategy, event = execute_transition(
+                    next_state.strategy,
+                    next_state.ledger,
+                    decision,
+                    signal.last_price,
+                    params,
+                    fees,
+                    max_debt_ratio=_f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60),
+                )
+                next_state.strategy = new_strategy
+                next_state.last_bar_ms = signal.bar_open_ms
+                audits = _execute_event(event, cfg, client, live=live)
+                action_note = f"{decision.action}:{decision.reason}"
+                if live:
+                    next_state.last_price = signal.last_price
+                    next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    store.save(next_state)
+                    state = next_state
+            else:
+                state.strategy = strategy_for_decision
+                state.last_bar_ms = signal.bar_open_ms
+                action_note = decision.reason
+                overlay_audit = _maintain_naked_overlay(state, snapshot, cfg, client, params, live=live)
+                audits.extend(overlay_audit)
+                if live:
+                    stop_audit = _maintain_long_stop(state, snapshot, cfg, client, params, live=live)
+                    audits.extend(stop_audit)
+                    state.last_price = signal.last_price
+                    state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    store.save(state)
+        else:
+            audits.extend(_maintain_naked_overlay(state, snapshot, cfg, client, params, live=live))
+            if live:
+                audits.extend(_maintain_long_stop(state, snapshot, cfg, client, params, live=live))
+
+    mode = "mainnet" if live else "report_only"
+    lines = [
+        f"hl-btc-hodl {mode} {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
+        f"state={state.strategy.state} action={action_note}",
+        f"spot_ubtc={snapshot.spot_btc:.8f} usdc_free={snapshot.spot_usdc_free:.2f} equity_usd={snapshot.equity_usd:.2f}",
+        f"perp_long={snapshot.perp_long_qty:.8f}@{snapshot.perp_long_entry:.2f} perp_short={snapshot.perp_short_qty:.8f}@{snapshot.perp_short_entry:.2f}",
+        f"close={signal.close:.2f} ema={signal.ema:.2f} last={signal.last_price:.2f}",
+    ]
+    if warnings:
+        lines.append("warnings=" + ",".join(warnings))
+    if audits:
+        lines.append("orders=" + repr(audits))
+    return "\n".join(lines)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Report-only scaffold for hl-btc-hodl.")
+    ap = argparse.ArgumentParser(description="hl-btc-hodl state engine")
     ap.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
-    ap.add_argument("--state", default=str(ROOT / "data" / "fsm_state.json"))
+    ap.add_argument("--execute", action="store_true", help="place live orders only when execution_target=mainnet")
     args = ap.parse_args()
-
-    cfg = load_config(args.config)
-    store = StateStore(args.state)
-    st = store.load()
-
-    print(f"hl-btc-hodl report_only {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}")
-    print(f"execution_target={cfg.get('execution', {}).get('execution_target', 'none')}")
-    print(render_state(st.strategy))
+    print(run_once(args.config, execute=args.execute))
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

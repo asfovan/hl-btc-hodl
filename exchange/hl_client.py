@@ -177,6 +177,16 @@ class HyperliquidHodlClient:
         )
         return _unwrap_order_response(resp)
 
+    def cancel(self, symbol: str, oid: int) -> dict[str, Any]:
+        resp = self.exchange.cancel(symbol, int(oid))
+        if not isinstance(resp, dict) or resp.get("status") != "ok":
+            raise HlOrderError(f"cancel failed: {resp!r}")
+        data = ((resp.get("response") or {}).get("data") or {})
+        statuses = data.get("statuses") or []
+        if statuses and isinstance(statuses[0], dict) and "error" in statuses[0]:
+            raise HlOrderError(str(statuses[0]["error"]))
+        return resp
+
     def spot_market_buy(
         self,
         symbol: str = "UBTC/USDC",
@@ -197,4 +207,3 @@ class HyperliquidHodlClient:
         out["requestedQty"] = qty_btc_est
         out["partial"] = filled < qty_btc_est
         return out
-

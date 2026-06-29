@@ -1,6 +1,6 @@
 # HL BTC-HODL 主策略文档 v0
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 已补 / 尚待主循环接入与灰度验收**（2026-06-29 21:32 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 与主循环 dry-run 已补 / 尚待小额 mainnet 灰度验收**（2026-06-29 21:55 CST）。本仓目标是把 `btc-hodl unhedge_2x`
 > 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
 > `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
 >
@@ -205,15 +205,17 @@ B-split
 - `bot/coin_accounting.py`：USDC 账户版币本位账本，覆盖平空买币、负债保留、固定 1x 多腿、资金费方向。
 - `bot/execution_plan.py`：winner 执行计划，覆盖 `unhedge_2x` 正常切换与 `naked_stop_split` 盘中平多后补空。
 - `bot/hl_order_router.py`：把执行计划翻译为 HL 风格 `market_open/market_close/place_trigger/spot_market_buy` 调用。
+- `bot/state_engine.py`：串起行情信号、账户快照、状态机、执行计划、订单路由与 JSON 状态保存；默认 report-only，只有 `--execute` 且 `execution_target=mainnet` 才会下单。
 - `exchange/hl_client.py`：签名执行客户端，包含 perp 开平、触发单、`UBTC/USDC` spot IOC 买入；`UBTC/USDC` 会解析到 HL 内部 spot coin `@142`。
+- `exchange/hl_account.py`：读取 spot UBTC/USDC、BTC perp long/short、equity、reduce-only SL 触发单。
 
 生产执行层必须继续解决以下问题后才能接 mainnet：
 
 | 问题 | 要求 |
 | --- | --- |
-| spot BTC/UBTC 下单 | `spot_market_buy()` adapter 已有；仍需主循环接入、余额读取和小额实测 |
-| perp long overlay | 本地账本/计划/HL client 已覆盖 NAKED_LONG 固定 1x 多腿；仍需主循环接入 |
-| perp short hedge | 本地账本/计划/HL client 已覆盖 HEDGED 全额空腿；仍需主循环接入 |
+| spot BTC/UBTC 下单 | `spot_market_buy()` adapter/主循环/余额读取已接入；仍需小额实测 |
+| perp long overlay | 本地账本/计划/HL client/主循环已覆盖 NAKED_LONG 固定 1x 多腿；仍需小额实测 |
+| perp short hedge | 本地账本/计划/HL client/主循环已覆盖 HEDGED 全额空腿；仍需小额实测 |
 | reduce-only 保护 | 本地计划已有 `perp_long_stop` 意图；仍需接 HL 条件单/等价保护 |
 | split watcher | 本地 `split_fired/complete_split_hedge` 已覆盖语义；仍需接 HL 持仓轮询和补空执行 |
 | 账户 NAV | spot + perp + cash 不重复、不漏计 |
@@ -247,3 +249,12 @@ B-split
 - `spot_market_buy("UBTC/USDC", qty_btc_est=...)` 会解析为 HL 内部 spot coin `@142`，再用 SDK `market_open(..., is_buy=True)` 下 aggressive IOC 买单。
 - router 的 spot 路径已从“需要外部适配器”改为可调用 `spot_market_buy`；fake live 测试已覆盖。
 - 裁决：spot adapter 已补，但状态机主循环还未把 signal → execution event → route → real client → state save 串起来；仍需小额 dry-run/mainnet 灰度后才能允许自动买 UBTC。
+
+### 2026-06-29 21:55 CST：主循环串联与账户监控
+
+- 新增主循环 `bot/state_engine.py`：读取 market signal、账户 snapshot、JSON state，按新 bar 触发 `decide()`，生成执行计划并路由到 `HyperliquidHodlClient`。
+- 新增账户监控 `exchange/hl_account.py`：读取 spot UBTC、USDC free/hold、BTC perp long/short、equity、open SL triggers。
+- 新增 NAKED_LONG overlay 对齐：若账户有 UBTC 现货但 perp 多腿不足，report-only 会显示待补多腿；live 下同样受 `max_order_btc` 硬保护。
+- 新增 live 硬保护：`execution.max_order_btc` 默认 `0.001`，任何 live 路由超过该数量直接拒绝。
+- 执行纪律：report-only 不下单、不保存状态；只有 `--execute` 且 `execution_target=mainnet` 才会下单并保存新状态。
+- 裁决：主循环已具备 dry-run 与 fake-live 覆盖；真实 mainnet 仍只允许小额灰度，先跑 report-only 核对账户快照，再由人工确认具体测试数量。

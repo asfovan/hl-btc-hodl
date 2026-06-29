@@ -43,6 +43,10 @@ class FakeExchange:
         self.calls.append(("order", name, is_buy, sz, limit_px, order_type, reduce_only))
         return self.response
 
+    def cancel(self, symbol, oid):
+        self.calls.append(("cancel", symbol, oid))
+        return {"status": "ok", "response": {"data": {"statuses": [{"success": True}]}}}
+
 
 def test_spot_market_buy_resolves_ubtc_pair_to_hl_coin() -> None:
     exchange = FakeExchange(_filled(oid=42, sz="0.05"))
@@ -96,6 +100,14 @@ def test_perp_and_trigger_methods_delegate_to_exchange() -> None:
     )
 
 
+def test_cancel_delegates_to_exchange() -> None:
+    exchange = FakeExchange(_filled())
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    assert client.cancel("BTC", 123)["status"] == "ok"
+    assert exchange.calls == [("cancel", "BTC", 123)]
+
+
 def test_credentials_loader_accepts_both_key_name_styles(tmp_path) -> None:
     env = tmp_path / ".env"
     env.write_text(
@@ -115,4 +127,3 @@ def test_credentials_loader_accepts_both_key_name_styles(tmp_path) -> None:
     creds = load_mainnet_credentials(env)
     assert creds.secret_key == "0x" + "3" * 64
     assert creds.account_address == "0x" + "4" * 40
-

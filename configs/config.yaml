@@ -4,6 +4,12 @@ execution:
   env_path: configs/.env.mainnet
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
+  state_path: data/fsm_state.json
+  # Live hard guard for gray-run. Increase only after explicit review.
+  max_order_btc: 0.001
+  slip: 0.0005
+  perp_fee: 0.0005
+  spot_fee: 0.0010
 
 strategy:
   # Winner mirror: btc-hodl unhedge_2x + naked_stop B-split.
