@@ -143,6 +143,34 @@ def test_run_once_live_guards_large_order(tmp_path) -> None:
         raise AssertionError("expected max_order_btc guard")
 
 
+def test_run_once_live_cancels_orphan_long_stop_on_cross_dn_hedge(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    client = FakeClient()
+    account = FakeAccount(
+        AccountSnapshot(
+            spot_btc=1.0,
+            perp_long_qty=1.0,
+            perp_long_entry=100.0,
+            long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+        )
+    )
+    signal = MarketSignal(
+        bar_open_ms=1000,
+        prev_close=101.0,
+        close=99.0,
+        prev_ema=100.0,
+        ema=100.0,
+        last_price=99.0,
+    )
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+
+    methods = [name for name, _ in client.calls]
+    assert "cancel" in methods
+    cancel_kwargs = next(kw for name, kw in client.calls if name == "cancel")
+    assert cancel_kwargs["oid"] == 999
+
+
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:
     cfg = _config(tmp_path)
     client = FakeClient()

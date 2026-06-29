@@ -136,20 +136,68 @@ def _build_runtime(cfg: dict[str, Any], client: Any | None, account: Any | None)
     return client, account, info
 
 
-def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool) -> list[dict[str, Any]]:
+def _drop_dust_spot_buys(routes, cfg: dict[str, Any], price: float):
+    """Skip sub-min-notional spot buy-backs.
+
+    HL rejects spot orders below `min_notional_usd`; a dust UNHEDGE buy-back
+    would otherwise crash the loop. Only the optional spot buy is dropped, never
+    a structural perp leg. The skipped BTC self-heals: `_sync_quantities` resets
+    `spot_btc` from the live snapshot on the next run.
+    """
+    min_notional = _f((cfg.get("risk") or {}).get("min_notional_usd"), 0.0)
+    if min_notional <= 0.0 or price <= 0.0:
+        return list(routes)
+    kept = []
+    for route in routes:
+        if route.method == "spot_market_buy":
+            notional = _f(route.kwargs.get("qty_btc_est")) * price
+            if notional < min_notional:
+                continue
+        kept.append(route)
+    return kept
+
+
+def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool, price: float = 0.0) -> list[dict[str, Any]]:
     execution = cfg.get("execution", {}) or {}
-    routes = route_intents(
-        event.intents,
-        perp_symbol=execution.get("perp_symbol", "BTC"),
-        spot_symbol=execution.get("spot_symbol", "UBTC/USDC"),
+    routes = list(
+        route_intents(
+            event.intents,
+            perp_symbol=execution.get("perp_symbol", "BTC"),
+            spot_symbol=execution.get("spot_symbol", "UBTC/USDC"),
+        )
     )
+    routes = _drop_dust_spot_buys(routes, cfg, price)
     _guard_routes(routes, cfg, live=live)
     if live and any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
         client.update_leverage(execution.get("perp_symbol", "BTC"), int(execution.get("leverage", 10)), True)
     return execute_routes(client, routes, dry_run=not live)
 
 
-def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool) -> list[dict[str, Any]]:
+def _cancel_long_stops(snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, state: BotState, *, live: bool) -> list[dict[str, Any]]:
+    """Cancel resting reduce-only long-stop triggers when leaving NAKED_LONG.
+
+    A `cross_dn`/`naked_stop` HEDGE transition closes the long leg but does not
+    consume the resting intrabar stop; without this it is orphaned on the book.
+    """
+    symbol = (cfg.get("execution", {}) or {}).get("perp_symbol", "BTC")
+    out: list[dict[str, Any]] = []
+    if live:
+        for stop in snapshot.long_stops:
+            oid = stop.get("oid")
+            if oid is None:
+                continue
+            try:
+                client.cancel(symbol, int(oid))
+                out.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(oid)}, "local_only": False})
+            except Exception as exc:  # noqa: BLE001 - surface but do not abort the transition
+                out.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(oid)}, "error": str(exc)})
+    state.long_stop_oid = None
+    state.long_stop_trigger = 0.0
+    state.long_stop_qty = 0.0
+    return out
+
+
+def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool, price: float = 0.0) -> list[dict[str, Any]]:
     strat = cfg.get("strategy", {}) or {}
     if not strat.get("naked_stop_intrabar", False):
         return []
@@ -178,7 +226,7 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
         return []
 
     event = type("StopEvent", (), {"intents": (intent,)})()
-    audit = _execute_event(event, cfg, client, live=live)
+    audit = _execute_event(event, cfg, client, live=live, price=price)
     if live:
         response = audit[0].get("response") if audit else {}
         state.long_stop_oid = int(response.get("orderId"))
@@ -187,7 +235,7 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
     return audit
 
 
-def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool) -> list[dict[str, Any]]:
+def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, params: StrategyParams, *, live: bool, price: float = 0.0) -> list[dict[str, Any]]:
     execution = cfg.get("execution", {}) or {}
     if not execution.get("reconcile_overlay", True):
         return []
@@ -198,7 +246,7 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
     if desired <= 0.0 or missing <= max(1e-8, desired * 0.01):
         return []
     event = type("OverlayEvent", (), {"intents": (OrderIntent("perp_long", "buy", missing),)})()
-    audit = _execute_event(event, cfg, client, live=live)
+    audit = _execute_event(event, cfg, client, live=live, price=price)
     if live:
         response = audit[0].get("response") if audit else {}
         filled = _f(response.get("executedQty"), missing)
@@ -260,7 +308,7 @@ def run_once(
         )
         next_state.strategy = new_strategy
         next_state.last_bar_ms = signal.bar_open_ms
-        audits = _execute_event(event, cfg, client, live=live)
+        audits = _execute_event(event, cfg, client, live=live, price=signal.last_price)
         action_note = event.reason
         if live:
             next_state.long_stop_oid = None
@@ -295,8 +343,11 @@ def run_once(
                 )
                 next_state.strategy = new_strategy
                 next_state.last_bar_ms = signal.bar_open_ms
-                audits = _execute_event(event, cfg, client, live=live)
+                audits = _execute_event(event, cfg, client, live=live, price=signal.last_price)
                 action_note = f"{decision.action}:{decision.reason}"
+                if decision.action == HEDGE:
+                    # Leaving NAKED_LONG: drop the orphaned resting long-stop trigger.
+                    audits.extend(_cancel_long_stops(snapshot, cfg, client, next_state, live=live))
                 if live:
                     next_state.last_price = signal.last_price
                     next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -306,27 +357,32 @@ def run_once(
                 state.strategy = strategy_for_decision
                 state.last_bar_ms = signal.bar_open_ms
                 action_note = decision.reason
-                overlay_audit = _maintain_naked_overlay(state, snapshot, cfg, client, params, live=live)
+                overlay_audit = _maintain_naked_overlay(state, snapshot, cfg, client, params, live=live, price=signal.last_price)
                 audits.extend(overlay_audit)
                 if live:
-                    stop_audit = _maintain_long_stop(state, snapshot, cfg, client, params, live=live)
+                    stop_audit = _maintain_long_stop(state, snapshot, cfg, client, params, live=live, price=signal.last_price)
                     audits.extend(stop_audit)
                     state.last_price = signal.last_price
                     state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                     store.save(state)
         else:
-            audits.extend(_maintain_naked_overlay(state, snapshot, cfg, client, params, live=live))
+            audits.extend(_maintain_naked_overlay(state, snapshot, cfg, client, params, live=live, price=signal.last_price))
             if live:
-                audits.extend(_maintain_long_stop(state, snapshot, cfg, client, params, live=live))
+                audits.extend(_maintain_long_stop(state, snapshot, cfg, client, params, live=live, price=signal.last_price))
                 state.last_price = signal.last_price
                 state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 store.save(state)
 
     mode = "mainnet" if live else "report_only"
+    ubtc_value = snapshot.spot_btc * signal.last_price
+    # equity_usd = perp accountValue (held margin + perp uPnL) + free spot USDC.
+    # NAV adds the UBTC inventory market value, the strategy's primary asset.
+    nav_usd = snapshot.equity_usd + ubtc_value
     lines = [
         f"hl-btc-hodl {mode} {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
         f"state={state.strategy.state} action={action_note}",
         f"spot_ubtc={snapshot.spot_btc:.8f} usdc_free={snapshot.spot_usdc_free:.2f} equity_usd={snapshot.equity_usd:.2f}",
+        f"nav_usd={nav_usd:.2f} (usdc_equity={snapshot.equity_usd:.2f} + ubtc_value={ubtc_value:.2f})",
         f"perp_long={snapshot.perp_long_qty:.8f}@{snapshot.perp_long_entry:.2f} perp_short={snapshot.perp_short_qty:.8f}@{snapshot.perp_short_entry:.2f}",
         f"close={signal.close:.2f} ema={signal.ema:.2f} last={signal.last_price:.2f}",
     ]
