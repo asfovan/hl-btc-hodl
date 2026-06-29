@@ -1,6 +1,6 @@
 # HL BTC-HODL 主策略文档 v0
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / 尚待 HL 真实下单与灰度验收**（2026-06-29 21:10 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 已补 / 尚待主循环接入与灰度验收**（2026-06-29 21:32 CST）。本仓目标是把 `btc-hodl unhedge_2x`
 > 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
 > `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
 >
@@ -204,15 +204,16 @@ B-split
 - `strategy/state_machine.py`：`NAKED_LONG ↔ HEDGED` 判定与成交态更新。
 - `bot/coin_accounting.py`：USDC 账户版币本位账本，覆盖平空买币、负债保留、固定 1x 多腿、资金费方向。
 - `bot/execution_plan.py`：winner 执行计划，覆盖 `unhedge_2x` 正常切换与 `naked_stop_split` 盘中平多后补空。
-- `bot/hl_order_router.py`：把执行计划翻译为 HL 风格 `market_open/market_close/place_trigger/spot_market_buy` 调用；spot/UBTC 买入仍标记为需要真实适配器。
+- `bot/hl_order_router.py`：把执行计划翻译为 HL 风格 `market_open/market_close/place_trigger/spot_market_buy` 调用。
+- `exchange/hl_client.py`：签名执行客户端，包含 perp 开平、触发单、`UBTC/USDC` spot IOC 买入；`UBTC/USDC` 会解析到 HL 内部 spot coin `@142`。
 
 生产执行层必须继续解决以下问题后才能接 mainnet：
 
 | 问题 | 要求 |
 | --- | --- |
-| spot BTC/UBTC 下单 | 已有本地意图；仍需接 HL 真实 spot/UBTC 买入与余额读取 |
-| perp long overlay | 本地账本/计划已覆盖 NAKED_LONG 固定 1x 多腿；仍需接 HL perp 下单 |
-| perp short hedge | 本地账本/计划已覆盖 HEDGED 全额空腿；仍需接 HL perp 下单 |
+| spot BTC/UBTC 下单 | `spot_market_buy()` adapter 已有；仍需主循环接入、余额读取和小额实测 |
+| perp long overlay | 本地账本/计划/HL client 已覆盖 NAKED_LONG 固定 1x 多腿；仍需主循环接入 |
+| perp short hedge | 本地账本/计划/HL client 已覆盖 HEDGED 全额空腿；仍需主循环接入 |
 | reduce-only 保护 | 本地计划已有 `perp_long_stop` 意图；仍需接 HL 条件单/等价保护 |
 | split watcher | 本地 `split_fired/complete_split_hedge` 已覆盖语义；仍需接 HL 持仓轮询和补空执行 |
 | 账户 NAV | spot + perp + cash 不重复、不漏计 |
@@ -239,3 +240,10 @@ B-split
 - 新增 B-split 本地语义：`naked_stop` 条件单盘中平多腿后，`complete_split_hedge` 按触发价记平多、按当前 proxy 开全额空，并把 FSM 推到 `HEDGED`。
 - 新增 HL order router：perp 多/空切换、reduce-only 平仓、reduce-only SL 触发单已经能路由为 HL 风格调用；spot/UBTC 买入仍需要单独实盘适配。
 - 裁决：代码已对齐 winner 的本地账本/执行计划/订单路由，但仍未接 HL spot/UBTC 真实买入、持仓轮询、订单幂等和灰度验收，因此仍不能 mainnet。
+
+### 2026-06-29 21:32 CST：补 HL spot/UBTC adapter
+
+- 新增 `exchange/hl_client.py`：兼容 `HL_PRIVATE_KEY/HL_WALLET_ADDRESS` 与 `HL_SECRET_KEY/HL_ACCOUNT_ADDRESS` 两套 env 命名；真实实例化时拒绝 testnet base URL。
+- `spot_market_buy("UBTC/USDC", qty_btc_est=...)` 会解析为 HL 内部 spot coin `@142`，再用 SDK `market_open(..., is_buy=True)` 下 aggressive IOC 买单。
+- router 的 spot 路径已从“需要外部适配器”改为可调用 `spot_market_buy`；fake live 测试已覆盖。
+- 裁决：spot adapter 已补，但状态机主循环还未把 signal → execution event → route → real client → state save 串起来；仍需小额 dry-run/mainnet 灰度后才能允许自动买 UBTC。

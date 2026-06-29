@@ -1,2 +1,5 @@
-"""Exchange adapter boundary for future HL spot/perp execution."""
+"""Exchange adapter boundary for HL spot/perp execution."""
 
+from .hl_client import HyperliquidHodlClient
+
+__all__ = ["HyperliquidHodlClient"]

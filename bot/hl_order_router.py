@@ -25,7 +25,7 @@ def route_intents(
 
     The route layer is intentionally thin: it records exact call intent without
     deciding quantities, PnL, or state. Spot/UBTC buys are marked as requiring a
-    real adapter because the V-D neighbor bot only has perp execution wired.
+    real adapter provided by `exchange.hl_client.HyperliquidHodlClient`.
     """
     routes: list[RoutedOrder] = []
     for intent in intents:
@@ -76,7 +76,6 @@ def route_intents(
                     intent,
                     "spot_market_buy",
                     {"symbol": spot_symbol, "qty_btc_est": intent.qty_btc},
-                    requires_spot_adapter=True,
                 )
             )
             continue
@@ -103,4 +102,3 @@ def execute_routes(client: Any, routes: Iterable[RoutedOrder], *, dry_run: bool 
         row["response"] = fn(**route.kwargs)
         out.append(row)
     return out
-

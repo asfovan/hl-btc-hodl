@@ -29,7 +29,7 @@ def test_routes_perp_switch_and_long_stop() -> None:
     }
 
 
-def test_routes_unhedge_and_marks_spot_adapter_requirement() -> None:
+def test_routes_unhedge_and_spot_buy() -> None:
     routes = route_intents(
         [
             OrderIntent("perp_short", "buy", 1.0, reduce_only=True),
@@ -40,7 +40,7 @@ def test_routes_unhedge_and_marks_spot_adapter_requirement() -> None:
     )
 
     assert [r.method for r in routes] == ["market_close", "spot_market_buy", "market_open"]
-    assert routes[1].requires_spot_adapter is True
+    assert routes[1].requires_spot_adapter is False
     assert routes[2].kwargs["is_buy"] is True
 
 
@@ -76,3 +76,19 @@ def test_execute_routes_fails_if_spot_adapter_missing_live() -> None:
     with pytest.raises(AttributeError):
         execute_routes(object(), routes, dry_run=False)
 
+
+def test_execute_routes_calls_spot_adapter_live() -> None:
+    routes = route_intents([OrderIntent("spot", "buy", 0.1)], spot_symbol="UBTC/USDC")
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls = []
+
+        def spot_market_buy(self, **kwargs):
+            self.calls.append(("spot_market_buy", kwargs))
+            return {"orderId": 7, "executedQty": "0.1"}
+
+    client = FakeClient()
+    live = execute_routes(client, routes, dry_run=False)
+    assert client.calls == [("spot_market_buy", {"symbol": "UBTC/USDC", "qty_btc_est": 0.1})]
+    assert live[0]["response"]["orderId"] == 7

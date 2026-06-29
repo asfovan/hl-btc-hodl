@@ -1,6 +1,9 @@
 execution:
   # none/report_only only until backtest and gray-run acceptance.
   execution_target: none
+  env_path: configs/.env.mainnet
+  spot_symbol: UBTC/USDC
+  perp_symbol: BTC
 
 strategy:
   # Winner mirror: btc-hodl unhedge_2x + naked_stop B-split.
@@ -18,3 +21,7 @@ strategy:
 risk:
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
+
+hyperliquid:
+  base_url: https://api.hyperliquid.xyz
+  timeout_seconds: 10
