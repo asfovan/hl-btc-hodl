@@ -1,12 +1,13 @@
 execution:
-  # none/report_only only until backtest and gray-run acceptance.
-  execution_target: none
+  # Requires CLI --execute as a second live gate.
+  execution_target: mainnet
   env_path: configs/.env.mainnet
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
   state_path: data/fsm_state.json
-  # Live hard guard for gray-run. Increase only after explicit review.
-  max_order_btc: 0.001
+  # Live hard guard for current full-overlay gray-run. Current spot is ~0.00673 UBTC.
+  max_order_btc: 0.01
+  leverage: 10
   slip: 0.0005
   perp_fee: 0.0005
   spot_fee: 0.0010

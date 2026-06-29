@@ -1,6 +1,6 @@
 # HL BTC-HODL 主策略文档 v0
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 与主循环 dry-run 已补 / 尚待小额 mainnet 灰度验收**（2026-06-29 21:55 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 与主循环已接入 / NAKED_LONG 多腿灰度已成交**（2026-06-29 23:13 CST）。本仓目标是把 `btc-hodl unhedge_2x`
 > 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
 > `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
 >
@@ -255,6 +255,17 @@ B-split
 - 新增主循环 `bot/state_engine.py`：读取 market signal、账户 snapshot、JSON state，按新 bar 触发 `decide()`，生成执行计划并路由到 `HyperliquidHodlClient`。
 - 新增账户监控 `exchange/hl_account.py`：读取 spot UBTC、USDC free/hold、BTC perp long/short、equity、open SL triggers。
 - 新增 NAKED_LONG overlay 对齐：若账户有 UBTC 现货但 perp 多腿不足，report-only 会显示待补多腿；live 下同样受 `max_order_btc` 硬保护。
-- 新增 live 硬保护：`execution.max_order_btc` 默认 `0.001`，任何 live 路由超过该数量直接拒绝。
+- 新增 live 硬保护：`execution.max_order_btc` 当前为 `0.01`，覆盖当前约 `0.00673 UBTC` 的全量 overlay 灰度；任何 live 路由超过该数量直接拒绝。
+- live 开 perp 前会按配置显式设置 `BTC` cross leverage，当前 `execution.leverage=10`。
 - 执行纪律：report-only 不下单、不保存状态；只有 `--execute` 且 `execution_target=mainnet` 才会下单并保存新状态。
 - 裁决：主循环已具备 dry-run 与 fake-live 覆盖；真实 mainnet 仍只允许小额灰度，先跑 report-only 核对账户快照，再由人工确认具体测试数量。
+
+### 2026-06-29 23:13 CST：真实数量 NAKED_LONG overlay 灰度
+
+- 用户确认按真实数量测试；配置切到双闸门：`execution_target=mainnet` + CLI `--execute`，并把 `max_order_btc` 调到 `0.01` 覆盖当前底仓。
+- report-only 核对：账户 `spot_ubtc=0.00672731`、`usdc_free≈99.92`、无 perp long/short，计划补 `BTC long 0.0067273081`。
+- 第一次 live 先被保护挡住：`execution_target=none`，未下单。
+- 第二次 live 开多腿时发现 HL SDK size 精度限制，补了按 `szDecimals` 向下取整；实际多腿成交为 `0.00672 BTC @59172`。
+- 随后挂 reduce-only SL 时发现 trigger 价格精度限制，补了 HL wire price 取整；SL 已 resting，订单号 `482912739510`，交易所显示 `trigger=56135.0 / sz=0.00672`。
+- 当前状态：`NAKED_LONG`，现货 `0.0067273081 UBTC`，perp long `0.00672 BTC @59172`，perp short `0`，USDC free 约 `59.7`。本地 `data/fsm_state.json` 已保存对应状态与 SL 锚。
+- 裁决：NAKED_LONG 进攻态真实下单链路已打通；下一次需灰度验证的是 `naked_stop` 触发后的平多与补空 split 流程，以及之后的 `UNHEDGE` 平空买 UBTC 再开多流程。

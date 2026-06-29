@@ -21,6 +21,10 @@ def _filled(oid=1, sz="0.1", px="60000"):
 
 class FakeInfo:
     name_to_coin = {"UBTC/USDC": "@142", "@142": "@142", "BTC": "BTC"}
+    asset_to_sz_decimals = {0: 5, 10142: 5}
+
+    def name_to_asset(self, name):
+        return {"BTC": 0, "@142": 10142, "UBTC/USDC": 10142}[name]
 
 
 class FakeExchange:
@@ -34,6 +38,10 @@ class FakeExchange:
     def market_open(self, name, is_buy, sz, px=None, slippage=0.01):
         self.calls.append(("market_open", name, is_buy, sz, px, slippage))
         return self.response
+
+    def update_leverage(self, leverage, symbol, is_cross=True):
+        self.calls.append(("update_leverage", leverage, symbol, is_cross))
+        return {"status": "ok"}
 
     def market_close(self, coin, sz=None, px=None, slippage=0.01):
         self.calls.append(("market_close", coin, sz, px, slippage))
@@ -59,6 +67,36 @@ def test_spot_market_buy_resolves_ubtc_pair_to_hl_coin() -> None:
     assert out["exchange_coin"] == "@142"
     assert out["symbol"] == "UBTC/USDC"
     assert out["partial"] is False
+
+
+def test_order_sizes_round_down_to_hl_size_decimals() -> None:
+    exchange = FakeExchange(_filled(sz="0.00672"))
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    client.market_open("BTC", True, 0.0067273081)
+    client.spot_market_buy("UBTC/USDC", qty_btc_est=0.0067273081)
+
+    assert exchange.calls[0] == ("market_open", "BTC", True, 0.00672, None, 0.01)
+    assert exchange.calls[1] == ("market_open", "@142", True, 0.00672, None, 0.01)
+
+
+def test_trigger_price_rounds_to_hl_wire_precision() -> None:
+    exchange = FakeExchange({"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 9}}]}}})
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    client.place_trigger("BTC", False, 0.0067273081, 56215.774999999994, "sl")
+
+    assert exchange.calls == [
+        (
+            "order",
+            "BTC",
+            False,
+            0.00672,
+            56215.0,
+            {"trigger": {"triggerPx": 56215.0, "isMarket": True, "tpsl": "sl"}},
+            True,
+        )
+    ]
 
 
 def test_spot_market_buy_reports_partial_fill() -> None:
@@ -106,6 +144,14 @@ def test_cancel_delegates_to_exchange() -> None:
 
     assert client.cancel("BTC", 123)["status"] == "ok"
     assert exchange.calls == [("cancel", "BTC", 123)]
+
+
+def test_update_leverage_delegates_to_exchange() -> None:
+    exchange = FakeExchange(_filled())
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    assert client.update_leverage("BTC", 10)["status"] == "ok"
+    assert exchange.calls == [("update_leverage", 10, "BTC", True)]
 
 
 def test_credentials_loader_accepts_both_key_name_styles(tmp_path) -> None:

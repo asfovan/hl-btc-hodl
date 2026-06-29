@@ -144,6 +144,8 @@ def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool) -> li
         spot_symbol=execution.get("spot_symbol", "UBTC/USDC"),
     )
     _guard_routes(routes, cfg, live=live)
+    if live and any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
+        client.update_leverage(execution.get("perp_symbol", "BTC"), int(execution.get("leverage", 10)), True)
     return execute_routes(client, routes, dry_run=not live)
 
 
@@ -316,6 +318,9 @@ def run_once(
             audits.extend(_maintain_naked_overlay(state, snapshot, cfg, client, params, live=live))
             if live:
                 audits.extend(_maintain_long_stop(state, snapshot, cfg, client, params, live=live))
+                state.last_price = signal.last_price
+                state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                store.save(state)
 
     mode = "mainnet" if live else "report_only"
     lines = [

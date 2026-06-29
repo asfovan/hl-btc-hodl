@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
 from typing import Any
 
@@ -139,19 +140,63 @@ class HyperliquidHodlClient:
         name_to_coin = getattr(info, "name_to_coin", {}) if info is not None else {}
         return str(name_to_coin.get(symbol, symbol))
 
+    def _round_size(self, symbol: str, sz: float) -> float:
+        info = getattr(self.exchange, "info", None)
+        decimals = 5
+        if info is not None:
+            try:
+                asset = info.name_to_asset(symbol)
+                decimals = int(info.asset_to_sz_decimals[asset])
+            except Exception:
+                decimals = 5
+        step = Decimal(1).scaleb(-decimals)
+        rounded = (Decimal(str(sz)) / step).to_integral_value(rounding=ROUND_DOWN) * step
+        out = float(rounded)
+        if out <= 0.0:
+            raise ValueError(f"size rounds to zero for {symbol}: {sz}")
+        return out
+
+    def _round_price(self, symbol: str, price: float, *, is_buy: bool) -> float:
+        info = getattr(self.exchange, "info", None)
+        decimals = 5
+        if info is not None:
+            try:
+                asset = info.name_to_asset(symbol)
+                decimals = int(info.asset_to_sz_decimals[asset])
+            except Exception:
+                decimals = 5
+        p = abs(Decimal(str(price)))
+        if p <= 0:
+            raise ValueError(f"price must be positive for {symbol}: {price}")
+        max_decimals = max(0, 6 - decimals)
+        int_digits = p.adjusted() + 1
+        allowed_decimals = min(max_decimals, 5 - int_digits)
+        if allowed_decimals < 0:
+            allowed_decimals = 0
+        tick = Decimal(1).scaleb(-allowed_decimals)
+        mode = ROUND_UP if is_buy else ROUND_DOWN
+        return float((Decimal(str(price)) / tick).to_integral_value(rounding=mode) * tick)
+
     def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01) -> dict[str, Any]:
         if sz <= 0.0:
             raise ValueError("sz must be positive")
-        resp = self.exchange.market_open(symbol, bool(is_buy), float(sz), None, float(slippage))
+        sz = self._round_size(symbol, sz)
+        resp = self.exchange.market_open(symbol, bool(is_buy), sz, None, float(slippage))
         out = _unwrap_order_response(resp)
         if out["resting"] or out["executedQty"] is None or _as_float(out["executedQty"]) <= 0.0:
             raise HlOrderError(f"market_open did not fill: {resp!r}")
         return out
 
+    def update_leverage(self, symbol: str, leverage: int, is_cross: bool = True) -> dict[str, Any]:
+        resp = self.exchange.update_leverage(int(leverage), symbol, is_cross)
+        if not isinstance(resp, dict) or resp.get("status") != "ok":
+            raise HlOrderError(f"update_leverage failed: {resp!r}")
+        return resp
+
     def market_close(self, symbol: str, sz: float | None = None, slippage: float = 0.01) -> dict[str, Any]:
         if sz is not None and sz <= 0.0:
             raise ValueError("sz must be positive")
-        resp = self.exchange.market_close(symbol, None if sz is None else float(sz), None, float(slippage))
+        resp = self.exchange.market_close(symbol, None if sz is None else self._round_size(symbol, sz), None, float(slippage))
         return _unwrap_order_response(resp)
 
     def place_trigger(
@@ -167,10 +212,12 @@ class HyperliquidHodlClient:
             raise ValueError("sz must be positive")
         if trigger_px <= 0.0:
             raise ValueError("trigger_px must be positive")
+        sz = self._round_size(symbol, sz)
+        trigger_px = self._round_price(symbol, trigger_px, is_buy=is_buy)
         resp = self.exchange.order(
             symbol,
             bool(is_buy),
-            float(sz),
+            sz,
             float(trigger_px),
             order_type={"trigger": {"triggerPx": float(trigger_px), "isMarket": True, "tpsl": tpsl}},
             reduce_only=reduce_only,
@@ -197,7 +244,8 @@ class HyperliquidHodlClient:
         if qty_btc_est <= 0.0:
             raise ValueError("qty_btc_est must be positive")
         coin = self._resolve_spot_coin(symbol)
-        resp = self.exchange.market_open(coin, True, float(qty_btc_est), None, float(slippage))
+        qty_btc_est = self._round_size(coin, qty_btc_est)
+        resp = self.exchange.market_open(coin, True, qty_btc_est, None, float(slippage))
         out = _unwrap_order_response(resp)
         filled = _as_float(out.get("executedQty"))
         if out["resting"] or filled <= 0.0:
