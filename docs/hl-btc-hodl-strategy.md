@@ -1,6 +1,6 @@
 # HL BTC-HODL 主策略文档 v0
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 尚待 HL 执行层验收**（2026-06-29 20:33 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / 尚待 HL 真实下单与灰度验收**（2026-06-29 21:10 CST）。本仓目标是把 `btc-hodl unhedge_2x`
 > 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
 > `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
 >
@@ -199,15 +199,21 @@ B-split
 
 ## 6. 执行层边界
 
-当前仓库只实现了纯状态机和 report-only 骨架。生产执行层必须解决以下问题后才能接 mainnet：
+当前仓库已经有三层本地语义：
+
+- `strategy/state_machine.py`：`NAKED_LONG ↔ HEDGED` 判定与成交态更新。
+- `bot/coin_accounting.py`：USDC 账户版币本位账本，覆盖平空买币、负债保留、固定 1x 多腿、资金费方向。
+- `bot/execution_plan.py`：winner 执行计划，覆盖 `unhedge_2x` 正常切换与 `naked_stop_split` 盘中平多后补空。
+
+生产执行层必须继续解决以下问题后才能接 mainnet：
 
 | 问题 | 要求 |
 | --- | --- |
-| spot BTC/UBTC 下单 | 能买入并持有底仓，且状态机不主动卖底仓 |
-| perp long overlay | NAKED_LONG 期开固定数量多腿 |
-| perp short hedge | HEDGED 期开全额空腿 |
-| reduce-only 保护 | naked_stop 盘中优先平多腿 |
-| split watcher | 多腿确认归零后再补全额空 |
+| spot BTC/UBTC 下单 | 已有本地意图；仍需接 HL 真实 spot/UBTC 买入与余额读取 |
+| perp long overlay | 本地账本/计划已覆盖 NAKED_LONG 固定 1x 多腿；仍需接 HL perp 下单 |
+| perp short hedge | 本地账本/计划已覆盖 HEDGED 全额空腿；仍需接 HL perp 下单 |
+| reduce-only 保护 | 本地计划已有 `perp_long_stop` 意图；仍需接 HL 条件单/等价保护 |
+| split watcher | 本地 `split_fired/complete_split_hedge` 已覆盖语义；仍需接 HL 持仓轮询和补空执行 |
 | 账户 NAV | spot + perp + cash 不重复、不漏计 |
 | 风险抵扣 | 确认 HL/统一账户下 spot 与 perp 的保证金抵扣机制 |
 | 灰度验收 | 小额触发一次平多、补空、平空、开多全链路 |
@@ -224,3 +230,10 @@ B-split
 - 旧报告里的 `W2-W5 +135.8%` 是生产候选裁决窗口，不是 `btc-hodl` 赢家总表收益口径，容易误读，已从主表移除。
 - B-split 对齐后：2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U`。
 - 裁决：收益口径已对齐 `btc-hodl`；B-split 是当前候选主线，但 `hl-btc-hodl` 仍缺 HL spot/UBTC 底仓执行、perp overlay、split watcher 和灰度验收，不能直接生产。
+
+### 2026-06-29 21:10 CST：winner 执行层本地语义对齐
+
+- 新增 USDC 账户版本地账本：正 USDC 才买 BTC，负 USDC 完整保留为债；`UNHEDGE` 后开固定数量 1x 多腿，不做 1h 再平衡。
+- 新增 winner 执行计划：`HEDGE` 先平多腿、买回正现金利润、再开全额空；`UNHEDGE` 先平空、利润买 BTC、再开 1x 多腿。
+- 新增 B-split 本地语义：`naked_stop` 条件单盘中平多腿后，`complete_split_hedge` 按触发价记平多、按当前 proxy 开全额空，并把 FSM 推到 `HEDGED`。
+- 裁决：代码已对齐 winner 的本地账本/执行计划，但仍未接 HL API、真实条件单、持仓轮询、订单幂等和灰度验收，因此仍不能 mainnet。

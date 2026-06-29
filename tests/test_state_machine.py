@@ -1,5 +1,5 @@
 from strategy.models import HEDGE, HEDGED, HOLD, NAKED_LONG, UNHEDGE, StrategyParams, StrategyState
-from strategy.state_machine import decide, update_hedge_low
+from strategy.state_machine import apply_fill, decide, update_hedge_low
 
 
 def test_naked_cross_down_to_hedge() -> None:
@@ -67,3 +67,16 @@ def test_not_ready_holds() -> None:
         params=StrategyParams(),
     )
     assert d.action == HOLD
+
+
+def test_apply_fill_hedge_and_unhedge_prices() -> None:
+    hedged, hedge_px = apply_fill(StrategyState(state=NAKED_LONG, naked_entry=100.0), HEDGE, 100.0, 0.0005)
+    assert hedge_px == 99.95
+    assert hedged.state == HEDGED
+    assert hedged.hedge_entry == 99.95
+    assert hedged.hedge_low == 99.95
+
+    naked, unhedge_px = apply_fill(hedged, UNHEDGE, 90.0, 0.0005)
+    assert unhedge_px == 90.045
+    assert naked.state == NAKED_LONG
+    assert naked.naked_entry == 90.045

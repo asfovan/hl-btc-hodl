@@ -3,16 +3,18 @@ execution:
   execution_target: none
 
 strategy:
+  # Winner mirror: btc-hodl unhedge_2x + naked_stop B-split.
+  variant: unhedge_2x
   symbol: BTC
   ema_timeframe: 1d
   tp_pct: 4.0
   sl_pct: 3.0
   naked_stop_pct: 5.0
   long_overlay_mult: 1.0
+  naked_stop_intrabar: true
   # This repo intentionally does not run constant-leverage rebalance.
   rebalance_enabled: false
 
 risk:
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
-
