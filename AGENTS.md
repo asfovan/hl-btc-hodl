@@ -24,6 +24,7 @@ This repo is not the old `hl-btc-lever` V-D bot. V-D is `LEVERED <-> FLAT` and U
 - No live exchange execution is wired.
 - `bot/state_engine.py` is report-only scaffolding.
 - Any production implementation must first be validated in `binance-backtest`.
+- Main strategy document: `docs/2026-06-29_1933_hl-usdc-hodl-strategy.md`.
 
 ## Workflow
 
@@ -43,4 +44,3 @@ This repo is not the old `hl-btc-lever` V-D bot. V-D is `LEVERED <-> FLAT` and U
 | `configs/` | Runtime config templates |
 | `docs/` | Design notes and backtest handoff records |
 | `tests/` | State-machine and persistence tests |
-
