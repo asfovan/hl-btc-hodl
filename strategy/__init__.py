@@ -1,2 +1,2 @@
-"""Pure strategy logic for hl-usdc-hodl."""
+"""Pure strategy logic for hl-btc-hodl."""
 

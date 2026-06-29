@@ -5,7 +5,7 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from strategy.models import NAKED_2X, StrategyState
+from strategy.models import NAKED_LONG, StrategyState
 
 
 @dataclass
@@ -16,7 +16,7 @@ class BotState:
 
     @classmethod
     def fresh(cls) -> "BotState":
-        return cls(strategy=StrategyState(state=NAKED_2X))
+        return cls(strategy=StrategyState(state=NAKED_LONG))
 
 
 class StateStore:
@@ -40,4 +40,3 @@ class StateStore:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
-

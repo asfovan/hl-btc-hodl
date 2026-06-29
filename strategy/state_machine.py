@@ -3,12 +3,12 @@ from __future__ import annotations
 import math
 
 from .models import (
+    HEDGE,
     HEDGED,
     HOLD,
-    NAKED_2X,
-    TO_HEDGE,
-    TO_NAKED_SL,
-    TO_NAKED_TP,
+    LEGACY_NAKED_2X,
+    NAKED_LONG,
+    UNHEDGE,
     Decision,
     StrategyParams,
     StrategyState,
@@ -17,6 +17,10 @@ from .models import (
 
 def _finite_positive(x: float) -> bool:
     return math.isfinite(x) and x > 0.0
+
+
+def _is_naked(state: StrategyState) -> bool:
+    return state.state in (NAKED_LONG, LEGACY_NAKED_2X)
 
 
 def update_hedge_low(state: StrategyState, close: float) -> StrategyState:
@@ -41,21 +45,22 @@ def decide(
     prev_ema: float,
     params: StrategyParams,
 ) -> Decision:
-    """Return the state transition for the USDC-HODL mirror.
+    """Return the btc-hodl-compatible state transition.
 
-    `NAKED_2X` means spot BTC plus a fixed-size 1x long perp overlay.
-    `HEDGED` means spot BTC plus a full-size short perp hedge.
+    The base FSM is exactly `NAKED_LONG <-> HEDGED`, as in btc-hodl.
+    `unhedge_2x` is an execution/accounting overlay: while NAKED_LONG,
+    the executor may hold spot BTC plus a fixed-size 1x long perp.
     """
     if not all(_finite_positive(x) for x in (close, prev_close, ema, prev_ema)):
         return Decision(HOLD, "not_ready")
 
-    if state.state == NAKED_2X:
+    if _is_naked(state):
         cross_dn = prev_close >= prev_ema and close < ema
         stop_dn = _finite_positive(state.naked_entry) and close <= state.naked_entry * (1.0 - params.naked_stop_frac)
         if cross_dn:
-            return Decision(TO_HEDGE, "cross_dn")
+            return Decision(HEDGE, "cross_dn")
         if stop_dn:
-            return Decision(TO_HEDGE, "naked_stop")
+            return Decision(HEDGE, "naked_stop")
         return Decision(HOLD, "naked_hold")
 
     if state.state == HEDGED:
@@ -65,10 +70,9 @@ def decide(
         tp_hit = close <= state.hedge_entry * (1.0 - params.tp_frac)
         sl_hit = close >= hedge_low * (1.0 + params.sl_frac)
         if tp_hit:
-            return Decision(TO_NAKED_TP, "hedge_tp")
+            return Decision(UNHEDGE, "hedge_tp")
         if sl_hit:
-            return Decision(TO_NAKED_SL, "hedge_sl")
+            return Decision(UNHEDGE, "hedge_sl")
         return Decision(HOLD, "hedged_hold")
 
     return Decision(HOLD, f"unknown_state:{state.state}")
-

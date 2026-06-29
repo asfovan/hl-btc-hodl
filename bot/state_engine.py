@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Report-only scaffold for hl-usdc-hodl.")
+    ap = argparse.ArgumentParser(description="Report-only scaffold for hl-btc-hodl.")
     ap.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
     ap.add_argument("--state", default=str(ROOT / "data" / "fsm_state.json"))
     args = ap.parse_args()
@@ -22,7 +22,7 @@ def main() -> int:
     store = StateStore(args.state)
     st = store.load()
 
-    print(f"hl-usdc-hodl report_only {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}")
+    print(f"hl-btc-hodl report_only {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}")
     print(f"execution_target={cfg.get('execution', {}).get('execution_target', 'none')}")
     print(render_state(st.strategy))
     return 0

@@ -1,2 +1,2 @@
-"""Bot scaffolding for hl-usdc-hodl."""
+"""Bot scaffolding for hl-btc-hodl."""
 

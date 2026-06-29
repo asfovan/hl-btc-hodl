@@ -1,0 +1,226 @@
+# HL BTC-HODL 主策略文档 v0
+
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 尚待 HL 执行层验收**（2026-06-29 20:33 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
+> `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
+>
+> 计价口径：主指标暂定 **BTC 库存增长**，同时强制输出 U 本位 NAV / U-MDD / 负债率 / 强平风险。
+> 时区：数据 UTC；用户阅读按北京时间（UTC+8）。
+>
+> 本文是 `hl-btc-hodl` 仓当前主策略指引。调参纪律：任何参数或执行机制上线前，必须先回 `/home/asfos/projects/binance-backtest` 新增专属回测；
+> 本文不能把 `btc-hodl` 或 `hl-btc-lever` 的历史数值直接当成本仓生产结论。
+
+---
+
+## 0. 一句话定义
+
+**用 USDC 账户持有 BTC 底仓，进攻期在底仓上叠一条固定数量 1x BTC 永续多腿；防御期不卖 BTC，
+而是平多腿并开全额永续空对冲，空单利润买回 BTC。**
+
+状态机完全参照 `btc-hodl`：base FSM 仍是 `NAKED_LONG ↔ HEDGED`；`unhedge_2x`
+的固定 1x 多腿是执行/会计 overlay，不是第三个状态。目标不是做一个更复杂的 V-D，而是做：
+
+```text
+spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
+```
+
+而不是：
+
+```text
+2x perp long  <->  0x USDC flat
+```
+
+---
+
+## 0.1 赢家总表
+
+> 口径：币本位，主指标=期末真净 BTC。日期对齐 `btc-hodl` 赢家总表：
+> `2024 NOBEAR = 2024-03-01→2025-10-01`；`2023 EX_W6 = 2023-01-09→2025-10-01`。
+> 两者均为独立冷启动，不是在长回测中途切窗。
+
+| 类别 | 方案 | 改执行层 | 形态 | 末持币 / 收益 | U-MDD | 关键风险 | 结论 |
+| --- | --- | :---: | :---: | ---: | ---: | --- | --- |
+| base 锁定 HODL | 现货裸多 ↔ 全额对冲收割，SHORT 利润买币、现货永不卖 | 否 | 1x 无杠杆 | 2024 NOBEAR `1.5295 BTC / +53.0%`；2023 EX_W6 `1.3901 BTC / +39.0%` | 2024 `-30.4%` / 2023 `-34.4%` | 无 2x 多腿；熊市对冲收割更友好 | 防御基座；不是 `hl-btc-hodl` 当前目标主线 |
+| unhedge_2x 收盘基线 | base + 平空后额外开 1x 永续多；下次 HEDGE 先平多再开空 | 否(收盘·次开) | ≈2x 多头 | 2024 NOBEAR `3.0277 BTC / +202.8% / 5.63x U`；2023 EX_W6 `6.2816 BTC / +528.2% / 41.73x U` | 2024 `-57.4%` / 2023 `-57.4%` | 负债→资不抵债路径；funding 倒贴；急跌慢一拍 | 进攻增强前身 / B-split 对照基线 |
+| ✅ 候选主线 unhedge_2x + naked_stop 盘中触发 | 条件单先平多腿、下一拍补空；本仓需实现 HL spot/UBTC + perp overlay | 是(B-split) | ≈2x | 2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U` | 2024 `-45.6%` / 2023 `-45.6%` | 带熊全程更差；真实 HL 滑点/补空延迟/spot 抵押规则未验收 | 收益口径已对齐 btc-hodl；仍需 HL 执行层和灰度验收 |
+
+---
+
+## 1. 目标函数
+
+主目标是 **BTC 库存增长**；U 本位指标只作为生存约束。若 BTC 增长依赖不可承受的负债、强平尾部或执行假设，不得上线。
+
+| 指标 | 用途 | 说明 |
+| --- | --- | --- |
+| 期末净 BTC | 主目标 | `spot_btc + cash / price + perp_pnl / price`，衡量是否真正囤到更多 BTC |
+| U 本位 NAV / U-MDD | 风险约束 | 衡量账户真实权益和回撤，避免“币多但资不抵债” |
+| 负债 / 现货市值 | 爆仓路径 | USDC 债务或保证金亏损不能超过底仓承载能力 |
+| 强平距离 | 尾部风险 | 只看收盘会低估急跌风险，回测必须用 low 做盘中校验 |
+
+---
+
+## 2. 状态机
+
+### 2.1 状态图
+
+```text
+默认 NAKED_LONG
+  spot BTC 底仓不卖
+  + fixed-size 1x BTC perp long overlay(unhedge_2x 执行层)
+  ≈ 2x 多头
+
+  ├─ A: 价格下穿日线 EMA21
+  └─ B: 从 naked_entry 续跌 naked_stop
+        ↓
+     平 perp long
+     开 full-size perp short
+        ↓
+
+HEDGED
+  spot BTC 底仓不卖
+  + full-size BTC perp short
+  净 delta ≈ 0
+
+  ├─ TP: 从 short_entry 下跌 tp%
+  │      平空，空单利润买 BTC，开 fixed 1x long → NAKED_LONG
+  │
+  └─ SL: 从 hedge_low 反弹 sl%
+         平空，结算盈亏，开 fixed 1x long → NAKED_LONG
+```
+
+### 2.2 动作定义
+
+| 动作 | 执行语义 | 结果状态 |
+| --- | --- | --- |
+| `HEDGE` | 平固定多腿；开与现货 BTC 等额的空腿 | `HEDGED` |
+| `UNHEDGE/TP` | 平空；若有正现金利润则买 BTC；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
+| `UNHEDGE/SL` | 平空；结算盈亏；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
+| `HOLD` | 只更新状态锚点，不调仓 | 当前状态 |
+
+### 2.3 与 V-D 的核心区别
+
+| 项 | `hl-btc-lever V-D` | `hl-btc-hodl` |
+| --- | --- | --- |
+| 进攻态 | 恒定 `2x` 永续多 | 现货 BTC + 固定数量 1x 永续多 |
+| 防御态 | 全 USDC，`0x` | 现货 BTC + 全额空，净 `0x` |
+| 下跌收益 | FLAT 只是避跌 | 空单赚钱，可买 BTC |
+| 再平衡 | 1h 调回 `2.0×equity` | 不做恒定杠杆再平衡 |
+| 费用结构 | 高频再平衡 + 多头 funding | 状态切换换手 + 多/空 funding |
+| 目标 | U NAV | BTC 库存，U 风控 |
+
+---
+
+## 3. 参数
+
+首版沿用 `btc-hodl unhedge_2x` 的锁定参数作为待验证起点：
+
+| 参数 | 起点值 | 含义 | 状态 |
+| --- | ---: | --- | --- |
+| base 周期 | 15m | 状态机评估和执行粒度 | 待回测确认 |
+| EMA 周期 | 1d | 下穿触发对冲 | 待回测确认 |
+| TP | 4% | HEDGED 期空单下跌收割 | 待回测确认 |
+| SL | 3% | HEDGED 期从最低点反弹摘对冲 | 待回测确认 |
+| naked_stop | 5% | NAKED_LONG 续跌保护 | 待回测确认 |
+| long_overlay_mult | 1.0 | 现货 BTC 等额多腿 | 待回测确认 |
+| rebalance | off | 不做恒定杠杆再平衡 | 设计约束 |
+
+注意：
+
+- `long_overlay_mult=1.0` 表示 `spot 1x + perp long 1x ≈ 2x`。
+- 如果未来要扫 `0.5/1.0/1.5` 多腿倍率，应作为新策略族，不能混入当前 `unhedge_2x` 镜像口径。
+- 任何参数变更先在 `binance-backtest` 跑跨窗，不在本仓直接调参。
+
+---
+
+## 4. 风险与命门
+
+| 命门 | 要求 | 裁决 |
+| --- | --- | --- |
+| 真实底仓 | 生产目标必须是 `spot BTC/UBTC + BTC perp overlay` | 纯 perp 模拟底仓只能临时仿真，不可直接上线 |
+| 负债 / 强平 | `max_debt_ratio` 初始沿用 `0.60`；强平检查用每根 low | 只挡加注，不主动卖币 |
+| 成本 | funding、手续费、滑点真实计入 | 不把 funding 当 edge |
+| 切换顺序 | 切防御先平多再补空；切进攻先平空、利润买 BTC、再开多 | 必须有 split watcher 或等价确认 |
+| 深熊 | 报告同时列全程、EX_W6、各 regime 独立收益和 U-MDD | `unhedge_2x` 深熊未必优，人工切换失败要单独披露 |
+
+---
+
+## 5. 回测计划
+
+必须新增专属回测，而不是复用 `hl-btc-lever V-D` 或直接搬 `btc-hodl` 数字。
+
+### 5.1 基准组
+
+| 组 | 口径 | 目的 |
+| --- | --- | --- |
+| BTC 1x | 买入并持有 BTC | 裸持基准 |
+| `hl-btc-lever V-D` | `2x perp ↔ FLAT` | 旧杠杆腿对照 |
+| `btc-hodl unhedge_2x A` | 收盘·次开 | 结构蓝本对照 |
+| `btc-hodl unhedge_2x B-split` | 盘中平多、下一拍补空 | 当前生产语义对照 |
+| `hl-btc-hodl A` | 收盘·次开 | 本仓基础口径 |
+| `hl-btc-hodl B-split` | 平多盘中、补空下一拍 | 本仓候选生产口径 |
+
+### 5.2 必须输出
+
+| 指标 | 要求 |
+| --- | --- |
+| 期末净 BTC | 主指标 |
+| 期末 U NAV | 必须列 |
+| 最大 U NAV | 识别峰值幻觉 |
+| U-MDD | 必须列 |
+| BTC 本位 MDD | 可选但建议 |
+| 最深负债率 | 必须列 |
+| 强平标记 | 全/折扣现货口径都列 |
+| funding / fee | 分开列 |
+| 开平多、开平空次数 | 必须列 |
+| W0-W6 分窗 | 必须列 |
+
+### 5.3 初始报告建议
+
+建议在 `binance-backtest` 新增：
+
+- `scripts/hl_btc_hodl_unhedge2x_ab.py`
+- `docs/backtest-result/YYYY-MM-DD_HHMM_hl-btc-hodl-unhedge2x-ab.md`
+
+第一版只跑：
+
+```text
+start=2023-01-09
+base=15m
+EMA=1d
+TP=4%
+SL=3%
+naked_stop=5%
+long_overlay_mult=1.0
+A 收盘·次开
+B-split
+```
+
+---
+
+## 6. 执行层边界
+
+当前仓库只实现了纯状态机和 report-only 骨架。生产执行层必须解决以下问题后才能接 mainnet：
+
+| 问题 | 要求 |
+| --- | --- |
+| spot BTC/UBTC 下单 | 能买入并持有底仓，且状态机不主动卖底仓 |
+| perp long overlay | NAKED_LONG 期开固定数量多腿 |
+| perp short hedge | HEDGED 期开全额空腿 |
+| reduce-only 保护 | naked_stop 盘中优先平多腿 |
+| split watcher | 多腿确认归零后再补全额空 |
+| 账户 NAV | spot + perp + cash 不重复、不漏计 |
+| 风险抵扣 | 确认 HL/统一账户下 spot 与 perp 的保证金抵扣机制 |
+| 灰度验收 | 小额触发一次平多、补空、平空、开多全链路 |
+
+---
+
+## 7. 裁决过程记录
+
+### 2026-06-29 20:33 CST：首轮专属 A/B-split 回测，口径对齐 btc-hodl 赢家总表
+
+报告：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-06-29_2033_hl-btc-hodl-aligned.md`。
+
+- 回测口径改为完全对齐 `btc-hodl` 赢家总表：`2024-03-01→2025-10-01` 与 `2023-01-09→2025-10-01`，两段均独立冷启动。
+- 旧报告里的 `W2-W5 +135.8%` 是生产候选裁决窗口，不是 `btc-hodl` 赢家总表收益口径，容易误读，已从主表移除。
+- B-split 对齐后：2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U`。
+- 裁决：收益口径已对齐 `btc-hodl`；B-split 是当前候选主线，但 `hl-btc-hodl` 仍缺 HL spot/UBTC 底仓执行、perp overlay、split watcher 和灰度验收，不能直接生产。
