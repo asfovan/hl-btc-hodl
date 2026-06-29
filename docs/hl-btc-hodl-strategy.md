@@ -204,6 +204,7 @@ B-split
 - `strategy/state_machine.py`：`NAKED_LONG ↔ HEDGED` 判定与成交态更新。
 - `bot/coin_accounting.py`：USDC 账户版币本位账本，覆盖平空买币、负债保留、固定 1x 多腿、资金费方向。
 - `bot/execution_plan.py`：winner 执行计划，覆盖 `unhedge_2x` 正常切换与 `naked_stop_split` 盘中平多后补空。
+- `bot/hl_order_router.py`：把执行计划翻译为 HL 风格 `market_open/market_close/place_trigger/spot_market_buy` 调用；spot/UBTC 买入仍标记为需要真实适配器。
 
 生产执行层必须继续解决以下问题后才能接 mainnet：
 
@@ -236,4 +237,5 @@ B-split
 - 新增 USDC 账户版本地账本：正 USDC 才买 BTC，负 USDC 完整保留为债；`UNHEDGE` 后开固定数量 1x 多腿，不做 1h 再平衡。
 - 新增 winner 执行计划：`HEDGE` 先平多腿、买回正现金利润、再开全额空；`UNHEDGE` 先平空、利润买 BTC、再开 1x 多腿。
 - 新增 B-split 本地语义：`naked_stop` 条件单盘中平多腿后，`complete_split_hedge` 按触发价记平多、按当前 proxy 开全额空，并把 FSM 推到 `HEDGED`。
-- 裁决：代码已对齐 winner 的本地账本/执行计划，但仍未接 HL API、真实条件单、持仓轮询、订单幂等和灰度验收，因此仍不能 mainnet。
+- 新增 HL order router：perp 多/空切换、reduce-only 平仓、reduce-only SL 触发单已经能路由为 HL 风格调用；spot/UBTC 买入仍需要单独实盘适配。
+- 裁决：代码已对齐 winner 的本地账本/执行计划/订单路由，但仍未接 HL spot/UBTC 真实买入、持仓轮询、订单幂等和灰度验收，因此仍不能 mainnet。
