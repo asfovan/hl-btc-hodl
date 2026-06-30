@@ -1,47 +1,74 @@
-# AGENTS.md - hl-btc-hodl rules and current status
+# AGENTS.md — hl-btc-hodl 规则与现状
 
-> Start here before changing this repo. User-facing replies should be in Chinese.
+> 改本仓任何东西前先读这里。面向用户的叙述一律用中文。
 
-## Project
+## P0 前置硬规则（改任何仓内代码/配置/文档**之前**必须执行）
 
-`hl-btc-hodl` is the planned Hyperliquid BTC-HODL mirror of `btc-hodl unhedge_2x`, running from a USDC/HL account.
+**先同步再动手**——动笔修改本仓任何文件前,按序:
 
-North star:
+1. `git fetch --prune origin`;
+2. 确认本地分支与 upstream 同步:`git status -sb` / `git rev-list --left-right --count @{u}...HEAD`;
+3. **落后(behind)** → 先 `git pull --ff-only` 再开工;
+4. **分叉(ahead+behind 同时非零)/ 合并冲突 / 存在不明本地改动** → **停止,向用户确认**,不擅自 merge/rebase/丢弃。
 
-- Keep a BTC spot/UBTC base position.
-- In attack mode, the base FSM state is `NAKED_LONG`; execution holds spot BTC plus a fixed-size 1x BTC perp long overlay.
-- In defense mode, keep spot BTC and replace the long overlay with a full BTC perp short hedge (`HEDGED`).
-- Short-hedge profit buys more BTC. Spot BTC is not sold by the strategy state machine.
-- No 1h constant-leverage rebalance. The perp overlay is fixed quantity until the next state transition.
-- Keep the FSM naming compatible with `btc-hodl`: `NAKED_LONG <-> HEDGED`. Do not model `NAKED_2X` as a separate third state.
+## 项目是什么
 
-This repo is not the old `hl-btc-lever` V-D bot. V-D is `LEVERED <-> FLAT` and U NAV oriented. This repo is BTC-inventory oriented, while still using a USDC/HL execution account.
+`hl-btc-hodl` 是 `btc-hodl unhedge_2x` 在 Hyperliquid 上的 BTC-HODL 镜像,跑在 USDC/HL 账户。
 
-## Current Status
+北极星:
 
-2026-06-29 bootstrap only:
+- 维持一笔 BTC 现货/UBTC 底仓。
+- 进攻态:基础 FSM 状态为 `NAKED_LONG`;执行 = 持现货 BTC + 一条固定数量的 1x BTC 永续多腿叠加。
+- 防守态:保留现货 BTC,把多腿叠加换成一条等额 BTC 永续空头对冲(`HEDGED`)。
+- 空头对冲的盈利用来买更多 BTC。现货 BTC 不被策略状态机卖出。
+- 不做 1h 恒定杠杆再平衡。永续叠加在下一次状态转移前是固定数量。
+- FSM 命名与 `btc-hodl` 保持兼容:`NAKED_LONG <-> HEDGED`。不要把 `NAKED_2X` 建模成独立的第三态。
 
-- Pure state-machine logic exists in `strategy/state_machine.py`.
-- No live exchange execution is wired.
-- `bot/state_engine.py` is report-only scaffolding.
-- Any production implementation must first be validated in `binance-backtest`.
-- Main strategy document: `docs/hl-btc-hodl-strategy.md`.
+本仓不是旧的 `hl-btc-lever` V-D bot。V-D 是 `LEVERED <-> FLAT`、U 本位 NAV 导向;本仓是 BTC 库存导向,
+但同样用 USDC/HL 执行账户。
 
-## Workflow
+## 当前现状
 
-- Strategy or parameter changes must start in `/home/asfos/projects/binance-backtest`.
-- Do not wire cron or mainnet execution without explicit user approval.
-- New dated docs/backtest reports must include `YYYY-MM-DD_HHMM`; the canonical main strategy doc is `docs/hl-btc-hodl-strategy.md`.
-- Keep this repo independent from `hl-btc-lever` and `btc-hodl`; copy concepts, not shared runtime state.
-- Run tests with `python -m pytest tests/` before committing code changes.
+2026-06-30(Claude 已验收;灰度运行,尚未接 cron):
 
-## Repo Map
+- 纯状态机逻辑在 `strategy/state_machine.py`;HL 执行已接线于 `bot/state_engine.py` + `bot/hl_order_router.py`,
+  受双闸保护(`--execute` 且 `execution.execution_target=mainnet`),并有 `max_order_btc` 灰度下单上限。
+- `data/fsm_state.json` 只存【当前】FSM 状态。每个 LIVE tick 另会向 `data/nav_snapshots.jsonl` append 一行,
+  供只读 dashboard 画余额曲线 —— 见下「Dashboard 遥测与风险口径」。
+- cron / 裸仓 watcher **不在本仓接线** —— 由专门的 VPS LIVE AGENT 负责。未经用户明确批准,不要接 cron 或
+  接 mainnet 执行。
+- 任何策略/参数改动必须先在 `binance-backtest` 验证。
+- 主策略文档:`docs/hl-btc-hodl-strategy.md`。
 
-| Path | Purpose |
+## Dashboard 遥测与风险口径(改账本 / NAV 前必读)
+
+- **NAV 时序**:每个 LIVE tick,`run_once` 向 `data/nav_snapshots.jsonl` append 一行 —— `{ts, nav, spot_btc, state}`,
+  其中 `nav` = 完整美金 NAV = `equity_usd`(perp `accountValue` + 未质押 free spot USDC)+ UBTC 库存市值。
+  append-only、fail-open(写失败只丢一个点,绝不阻断交易)。dashboard 读它画「BTC Stack & Equity」曲线 +
+  美金本位 TWR。**保持 append-only**(不要改成 DB / 整文件原子重写)。
+- **USDC 负债账本仅用于回测**(命门)。`bot/coin_accounting.py` 里 `ledger.usdc`(负 = 借入)与 `risk.max_debt_ratio`
+  建模的是 `btc-hodl unhedge_2x` 的币本位仿真。LIVE 的 `_sync_quantities` 只写 `spot_btc / long_qty / short_qty`,
+  **从不写 `ledger.usdc`**,所以实盘恒为 0。HL 统一账户下 2x 那条腿是 **perp(保证金/杠杆)**,不是借 USDC:
+  实盘**不存在 funding debt**。真实账户风险 = perp 杠杆 + 强平价,这也正是 dashboard 为本 bot 显示的内容
+  (NAV / USDC·NAV / 强平价),**而非** Funding/Hidden Debt。若将来让 LIVE 引擎真的维护 `ledger.usdc`,
+  须同步更新 dashboard 契约。
+
+## 工作约定
+
+- 策略或参数改动必须从 `/home/asfos/projects/binance-backtest` 起步。
+- 未经用户明确批准,不要接 cron 或 mainnet 执行。
+- 新的带日期的文档/回测报告须含 `YYYY-MM-DD_HHMM`;权威主策略文档为 `docs/hl-btc-hodl-strategy.md`。
+- 本仓与 `hl-btc-lever`、`btc-hodl` 保持独立;复制概念,不共享运行时状态。
+- 改代码前用 `python -m pytest tests/` 跑测试。
+
+## 仓库地图
+
+| 路径 | 用途 |
 | --- | --- |
-| `strategy/` | Pure state-machine and model code |
-| `bot/` | Report-only engine, config and state persistence |
-| `exchange/` | Future HL/spot execution adapter boundary |
-| `configs/` | Runtime config templates |
-| `docs/` | Design notes and backtest handoff records |
-| `tests/` | State-machine and persistence tests |
+| `strategy/` | 纯状态机与模型代码 |
+| `bot/` | 执行引擎(report-only / mainnet 双闸)、配置与状态持久化 |
+| `exchange/` | HL/现货执行适配边界 |
+| `configs/` | 运行时配置模板 |
+| `data/` | 运行时状态(gitignored):`fsm_state.json`(当前 FSM)+ append-only `nav_snapshots.jsonl`(dashboard NAV 遥测) |
+| `docs/` | 设计笔记与回测交接记录 |
+| `tests/` | 状态机与持久化测试 |
