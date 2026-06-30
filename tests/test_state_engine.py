@@ -142,6 +142,30 @@ def test_run_once_live_executes_and_saves(tmp_path) -> None:
     assert (tmp_path / "state.json").exists()
 
 
+def test_run_once_live_appends_nav_snapshot(tmp_path) -> None:
+    """Live tick appends one NAV line (full USD NAV + UBTC stack) next to the
+    state file; report_only writes nothing."""
+    signal = MarketSignal(
+        bar_open_ms=1000, prev_close=101.0, close=99.0, prev_ema=100.0, ema=100.0, last_price=99.0
+    )
+    snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=100.0, equity_usd=500.0)
+    nav_file = tmp_path / "nav_snapshots.jsonl"
+
+    # report_only: no NAV file written.
+    run_once(str(_config(tmp_path)), client=FakeClient(), account=FakeAccount(snap),
+             signal=signal, now_ms=2000)
+    assert not nav_file.exists()
+
+    # live: one line appended, nav = equity_usd + spot_btc*last_price.
+    run_once(str(_config(tmp_path, execution_target="mainnet")), execute=True,
+             client=FakeClient(), account=FakeAccount(snap), signal=signal, now_ms=2000)
+    rows = [json.loads(ln) for ln in nav_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 1
+    assert rows[0]["ts"] == 2000
+    assert rows[0]["nav"] == 500.0 + 1.0 * 99.0
+    assert rows[0]["spot_btc"] == 1.0
+
+
 def test_run_once_live_guards_large_order(tmp_path) -> None:
     cfg = _config(tmp_path, execution_target="mainnet")
     text = cfg.read_text(encoding="utf-8").replace("max_order_btc: 2.0", "max_order_btc: 0.5")

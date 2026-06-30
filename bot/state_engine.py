@@ -19,7 +19,7 @@ from bot.execution_plan import (
 )
 from bot.hl_order_router import execute_routes, route_intents
 from bot.market_data import MarketSignal, load_market_signal
-from bot.state_store import BotState, StateStore
+from bot.state_store import BotState, NavSnapshotStore, StateStore
 from exchange.hl_account import AccountSnapshot, HyperliquidAccountMonitor
 from exchange.hl_client import HyperliquidHodlClient
 from strategy.models import HEDGE, HOLD, HEDGED, NAKED_LONG, Decision, StrategyParams, StrategyState
@@ -395,6 +395,19 @@ def run_once(
     # equity_usd = perp accountValue (held margin + perp uPnL) + free spot USDC.
     # NAV adds the UBTC inventory market value, the strategy's primary asset.
     nav_usd = snapshot.equity_usd + ubtc_value
+
+    # NAV time-series telemetry: append one line per live tick (full USD NAV +
+    # UBTC stack) for the dashboard's dense balance curve. Pure telemetry ->
+    # fail-open: a write failure loses one point but must never block trading.
+    if live and nav_usd > 0:
+        nav_store_path = execution.get("nav_store") or str(Path(store_path).parent / "nav_snapshots.jsonl")
+        try:
+            NavSnapshotStore(nav_store_path).append(
+                ts=now_ms, nav=nav_usd, spot_btc=snapshot.spot_btc, state=state.strategy.state,
+            )
+        except Exception as exc:  # noqa: BLE001 - telemetry write must not block trading
+            warnings.append(f"nav snapshot append failed (ignored): {exc}")
+
     lines = [
         f"hl-btc-hodl {mode} {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
         f"state={state.strategy.state} action={action_note}",

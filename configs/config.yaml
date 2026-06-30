@@ -5,6 +5,9 @@ execution:
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
   state_path: data/fsm_state.json
+  # Append-only NAV time-series for the dashboard's dense balance curve (one line
+  # per live tick). Pure telemetry; written fail-open, never blocks trading.
+  nav_store: data/nav_snapshots.jsonl
   # Live hard guard for current full-overlay gray-run. Current spot is ~0.00673 UBTC.
   max_order_btc: 0.01
   leverage: 10

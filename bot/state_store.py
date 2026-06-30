@@ -52,3 +52,40 @@ class StateStore:
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
+
+
+class NavSnapshotStore:
+    """Account-NAV time series (append-only JSONL, one line per tick).
+
+    Separate responsibility from fsm_state.json (which holds only the CURRENT
+    state): this keeps HISTORY for the dashboard's dense NAV / BTC-stack curve.
+    Each line is a standalone JSON object, append-only — a crash loses at most the
+    line being written; already-flushed lines are intact, so no atomic whole-file
+    rewrite is needed. Each record:
+      ts        UTC milliseconds
+      nav       full account NAV in USD (equity_usd + UBTC inventory value)
+      spot_btc  UBTC spot stack (the accumulation axis), optional
+      state     strategy state (NAKED_LONG / HEDGED ...), optional
+    Persisting is pure telemetry: a write failure loses one data point, so the
+    CALLER MUST fail open — it must never block trading.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+
+    def append(
+        self,
+        *,
+        ts: int,
+        nav: float,
+        spot_btc: float | None = None,
+        state: str | None = None,
+    ) -> None:
+        rec: dict = {"ts": int(ts), "nav": float(nav)}
+        if spot_btc is not None:
+            rec["spot_btc"] = float(spot_btc)
+        if state is not None:
+            rec["state"] = str(state)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
