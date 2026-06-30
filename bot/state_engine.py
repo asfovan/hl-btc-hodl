@@ -19,6 +19,7 @@ from bot.execution_plan import (
 )
 from bot.hl_order_router import execute_routes, route_intents
 from bot.market_data import MarketSignal, load_market_signal
+from bot import reporting
 from bot.state_store import BotState, NavSnapshotStore, StateStore
 from exchange.hl_account import AccountSnapshot, HyperliquidAccountMonitor
 from exchange.hl_client import HyperliquidHodlClient
@@ -408,19 +409,30 @@ def run_once(
         except Exception as exc:  # noqa: BLE001 - telemetry write must not block trading
             warnings.append(f"nav snapshot append failed (ignored): {exc}")
 
-    lines = [
-        f"hl-btc-hodl {mode} {datetime.now(timezone.utc):%Y-%m-%d %H:%M:%S UTC}",
-        f"state={state.strategy.state} action={action_note}",
-        f"spot_ubtc={snapshot.spot_btc:.8f} usdc_free={snapshot.spot_usdc_free:.2f} equity_usd={snapshot.equity_usd:.2f}",
-        f"nav_usd={nav_usd:.2f} (usdc_equity={snapshot.equity_usd:.2f} + ubtc_value={ubtc_value:.2f})",
-        f"perp_long={snapshot.perp_long_qty:.8f}@{snapshot.perp_long_entry:.2f} perp_short={snapshot.perp_short_qty:.8f}@{snapshot.perp_short_entry:.2f}",
-        f"close={signal.close:.2f} ema={signal.ema:.2f} last={signal.last_price:.2f}",
-    ]
-    if warnings:
-        lines.append("warnings=" + ",".join(warnings))
-    if audits:
-        lines.append("orders=" + repr(audits))
-    return "\n".join(lines)
+    return reporting.render({
+        "mode": mode,
+        "bar_open_ms": signal.bar_open_ms,
+        "state": state.strategy.state,
+        "action_note": action_note,
+        "spot_btc": snapshot.spot_btc,
+        "equity_usd": snapshot.equity_usd,  # USDC-side equity
+        "nav_usd": nav_usd,
+        "last": signal.last_price,
+        "ema": signal.ema,
+        "naked_entry": state.strategy.naked_entry,
+        "hedge_entry": state.strategy.hedge_entry,
+        "hedge_low": state.strategy.hedge_low,
+        "perp_long_qty": snapshot.perp_long_qty,
+        "perp_long_entry": snapshot.perp_long_entry,
+        "perp_short_qty": snapshot.perp_short_qty,
+        "perp_short_entry": snapshot.perp_short_entry,
+        "perp_upl": snapshot.perp_upl,
+        "naked_stop_frac": params.naked_stop_frac,
+        "tp_frac": params.tp_frac,
+        "sl_frac": params.sl_frac,
+        "warnings": warnings,
+        "audits": audits,
+    })
 
 
 def main() -> int:

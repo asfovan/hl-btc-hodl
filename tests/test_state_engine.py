@@ -113,8 +113,8 @@ def test_run_once_report_only_routes_hedge_without_saving(tmp_path) -> None:
 
     out = run_once(str(cfg), client=client, account=account, signal=signal, now_ms=2000)
 
-    assert "report_only" in out
-    assert "HEDGE:cross_dn" in out
+    assert "📝纸面" in out  # report_only card tag
+    assert "下穿EMA开空对冲" in out  # action label for HEDGE:cross_dn
     assert "market_close" in out
     assert "market_open" in out
     assert client.calls == []
@@ -136,7 +136,7 @@ def test_run_once_live_executes_and_saves(tmp_path) -> None:
 
     out = run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
 
-    assert "mainnet" in out
+    assert "📝纸面" not in out  # live (mainnet) card has no paper tag
     assert client.calls[0][0] == "market_close"
     assert client.calls[-1][0] == "market_open"
     assert (tmp_path / "state.json").exists()
@@ -229,7 +229,7 @@ def test_split_above_trigger_is_manual_close_reopens_overlay(tmp_path) -> None:
     out = run_once(str(cfg), client=FakeClient(), account=account, signal=signal, now_ms=2000)
 
     assert "naked_stop_split" not in out
-    assert "state=NAKED_LONG" in out
+    assert "NAKED_LONG" in out
     assert "market_open" in out  # overlay re-open
     assert "'is_buy': True" in out  # a long buy, not a short
 
@@ -264,7 +264,7 @@ def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None
 
     out = run_once(str(cfg), client=client, account=account, signal=signal, now_ms=2000)
 
-    assert "action=naked_hold" in out
+    assert "维持" in out  # action label for naked_hold
     assert "market_open" in out
     assert "'is_buy': True" in out
     assert client.calls == []
