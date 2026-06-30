@@ -1,0 +1,290 @@
+"""Read-only daily reconcile + coin-denominated status report (HL HODL idiom).
+
+Mirrors the sibling btc-hodl `bot/reconcile.py` push pattern: a standalone,
+READ-ONLY reconciler that aligns the local FSM ledger (data/fsm_state.json) with
+Hyperliquid account truth (spot UBTC / 1x BTC perp overlay / uPnL / equity /
+liquidation price), folds in the NAV time-series tail, and renders a compact
+plain-text card to stdout. The songshu no_agent cron forwards stdout verbatim to
+Telegram once a day. **It never places orders and never mutates state** — it only
+reads, exactly like the trading engine's report-only path.
+
+Drift triage (the HL HODL analogue of btc-hodl's reconcile flags):
+  - state desync : local FSM state vs the state implied by real positions.
+  - spot drift   : ledger spot UBTC vs real spot UBTC balance.
+  - overlay drift: expected 1x perp-long overlay vs the real perp-long size.
+  - unexpected short: a NAKED_LONG book that somehow holds a live perp short.
+  - liq buffer   : current price distance to the perp liquidation price.
+  - stop anchor  : whether the resting naked_stop trigger is still present.
+A quiet, fully-reconciled book still emits a single "✅ reconciled" line, so the
+daily cron is a positive heartbeat ("no news is good news" does NOT apply here —
+this line is the once-a-day proof the bot is alive and consistent).
+
+`python -m bot.daily_report [--config configs/config.yaml]`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from bot.config import load_config
+from bot.market_data import load_market_signal
+from bot.state_engine import ROOT, _build_runtime, _f, _strategy_params
+from bot.state_store import StateStore
+from strategy.models import HEDGED, LEGACY_NAKED_2X, NAKED_LONG
+
+_TOL_BTC = 1e-4  # spot/overlay reconcile tolerance (BTC); below this = noise.
+
+
+def _liq_px(user_state: dict[str, Any], symbol: str = "BTC") -> float:
+    """Read the perp liquidation price from raw HL user_state (read-only).
+
+    The shared AccountSnapshot intentionally does not surface liq price (it is not
+    needed on the trading path), so the report reads it straight from the raw
+    assetPositions dict rather than widening the trading-path dataclass.
+    """
+    for ap in user_state.get("assetPositions", []) or []:
+        pos = ap.get("position") or {}
+        if str(pos.get("coin")) != str(symbol):
+            continue
+        if _f(pos.get("szi")) == 0.0:
+            continue
+        return _f(pos.get("liquidationPx"))
+    return 0.0
+
+
+def _nav_tail(path: str | Path, *, limit: int = 2) -> list[dict[str, Any]]:
+    """Return up to the last `limit` NAV snapshot records (read-only, fail-open)."""
+    p = Path(path)
+    if not p.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return out[-limit:]
+
+
+@dataclass
+class DailyReport:
+    has_local: bool
+    state: str = ""
+    apparent_state: str = ""
+    state_match: bool = True
+    # Coin-denominated reconcile (UBTC is the accumulation axis).
+    ledger_spot_btc: float = 0.0
+    real_spot_btc: float = 0.0
+    spot_diff: float = 0.0
+    # 1x perp-long overlay (the HODL idiom's only perp leg under NAKED_LONG).
+    expected_long_btc: float = 0.0
+    real_long_btc: float = 0.0
+    long_diff: float = 0.0
+    long_entry: float = 0.0
+    real_short_btc: float = 0.0
+    perp_upl: float = 0.0
+    # Risk + valuation.
+    equity_usd: float = 0.0
+    nav_usd: float = 0.0
+    nav_prev: Optional[float] = None
+    last_price: float = 0.0
+    naked_entry: float = 0.0
+    naked_stop_trigger: float = 0.0
+    liq_px: float = 0.0
+    liq_distance: Optional[float] = None  # current price -> liq px (perp long: down)
+    has_stop_anchor: bool = False
+    updated_at: str = ""
+    flags: list[str] = field(default_factory=list)
+
+
+def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None,
+              signal: Any = None, now_ms: int | None = None,
+              liq_warn_pct: float = 0.20) -> DailyReport:
+    """Build the read-only reconcile report. Same bootstrap as the engine."""
+    execution = config.get("execution", {}) or {}
+    params = _strategy_params(config)
+    symbol = execution.get("perp_symbol", "BTC")
+
+    client, account, info = _build_runtime(config, client, account)
+    if signal is None:
+        strat = config.get("strategy", {}) or {}
+        signal = load_market_signal(
+            info,
+            symbol=symbol,
+            base_interval=strat.get("base", "15m"),
+            ema_interval=strat.get("ema_timeframe", "1d"),
+            now_ms=now_ms,
+        )
+    snapshot = account.snapshot(symbol=symbol, spot_token="UBTC")
+    user_state = account.user_state()
+    liq_px = _liq_px(user_state, symbol)
+    last_price = signal.last_price
+
+    store_path = execution.get("state_path") or str(ROOT / "data" / "fsm_state.json")
+    nav_path = execution.get("nav_store") or str(Path(store_path).parent / "nav_snapshots.jsonl")
+
+    ubtc_value = snapshot.spot_btc * last_price
+    nav_usd = snapshot.equity_usd + ubtc_value
+    nav_records = _nav_tail(nav_path, limit=2)
+    nav_prev = _f(nav_records[0].get("nav")) if len(nav_records) >= 2 else None
+
+    if not Path(store_path).exists():
+        return DailyReport(
+            has_local=False,
+            real_spot_btc=snapshot.spot_btc, real_long_btc=snapshot.perp_long_qty,
+            real_short_btc=snapshot.perp_short_qty, perp_upl=snapshot.perp_upl,
+            equity_usd=snapshot.equity_usd, nav_usd=nav_usd, nav_prev=nav_prev,
+            last_price=last_price, liq_px=liq_px,
+            flags=["ℹ️ no local FSM state (engine not cold-started yet) — nothing to reconcile"],
+        )
+
+    state = StateStore(store_path).load()
+    st = state.strategy.state
+    is_naked = st in (NAKED_LONG, LEGACY_NAKED_2X)
+    apparent = HEDGED if snapshot.perp_short_qty > _TOL_BTC else NAKED_LONG
+    expected_long = snapshot.spot_btc * params.long_overlay_mult if is_naked else 0.0
+    stop_trigger = state.long_stop_trigger or (
+        state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
+        if state.strategy.naked_entry else 0.0
+    )
+    liq_distance = (1.0 - liq_px / last_price) if (liq_px > 0 and last_price > 0) else None
+
+    r = DailyReport(
+        has_local=True,
+        state=st,
+        apparent_state=apparent,
+        state_match=(apparent == st if not is_naked else apparent == NAKED_LONG),
+        ledger_spot_btc=state.ledger.spot_btc,
+        real_spot_btc=snapshot.spot_btc,
+        spot_diff=snapshot.spot_btc - state.ledger.spot_btc,
+        expected_long_btc=expected_long,
+        real_long_btc=snapshot.perp_long_qty,
+        long_diff=expected_long - snapshot.perp_long_qty,
+        long_entry=snapshot.perp_long_entry,
+        real_short_btc=snapshot.perp_short_qty,
+        perp_upl=snapshot.perp_upl,
+        equity_usd=snapshot.equity_usd,
+        nav_usd=nav_usd,
+        nav_prev=nav_prev,
+        last_price=last_price,
+        naked_entry=state.strategy.naked_entry,
+        naked_stop_trigger=stop_trigger,
+        liq_px=liq_px,
+        liq_distance=liq_distance,
+        has_stop_anchor=bool(state.long_stop_oid),
+        updated_at=state.updated_at,
+    )
+
+    # --- drift triage ---
+    if not r.state_match:
+        r.flags.append(f"🚨 state desync: local FSM={st} but real positions imply {apparent} "
+                       "(missed fill / missed tick / manual intervention?)")
+    if abs(r.spot_diff) > _TOL_BTC:
+        r.flags.append(f"⚠️ spot drift: ledger {r.ledger_spot_btc:.6f} vs real {r.real_spot_btc:.6f} UBTC "
+                       f"(diff {r.spot_diff:+.6f})")
+    if is_naked and abs(r.long_diff) > _TOL_BTC:
+        r.flags.append(f"⚠️ overlay drift: expected 1x long {r.expected_long_btc:.6f} vs real "
+                       f"{r.real_long_btc:.6f} BTC (diff {r.long_diff:+.6f})")
+    if is_naked and r.real_short_btc > _TOL_BTC:
+        r.flags.append(f"🚨 unexpected perp short {r.real_short_btc:.6f} BTC on a NAKED_LONG book")
+    if r.liq_distance is not None and 0 <= r.liq_distance <= liq_warn_pct:
+        r.flags.append(f"🚨 liq buffer thin: price {r.liq_distance*100:.1f}% above liq {r.liq_px:.1f}")
+    if is_naked and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor:
+        r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
+    if not r.flags:
+        r.flags.append("✅ reconciled (state / spot / overlay / liq buffer all consistent)")
+    return r
+
+
+def _pct(x: Optional[float], signed: bool = True) -> str:
+    if x is None:
+        return "—"
+    return f"{x*100:+.2f}%" if signed else f"{x*100:.2f}%"
+
+
+def _money(v: Optional[float], decimals: int = 2) -> str:
+    if v is None:
+        return "—"
+    return f"${v:,.{decimals}f}"
+
+
+def _money_signed(v: Optional[float], decimals: int = 2) -> str:
+    if v is None:
+        return "—"
+    sign = "+" if v >= 0 else "-"
+    return f"{sign}${abs(v):,.{decimals}f}"
+
+
+def _hkt(iso: str) -> str:
+    """Render an ISO-8601 UTC timestamp as `HH:MM m.d HKT` (UTC+8)."""
+    if not iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        hkt = dt.astimezone(timezone(timedelta(hours=8)))
+        return f"{hkt:%H:%M} {hkt.month}.{hkt.day} HKT"
+    except ValueError:
+        return iso
+
+
+def render_daily(r: DailyReport) -> str:
+    L = ["== hl-btc-hodl daily reconcile =="]
+    if not r.has_local:
+        L.append(r.flags[0])
+        L.append(f"real spot {r.real_spot_btc:.8f} UBTC · perp_long {r.real_long_btc:.8f} · "
+                 f"NAV {_money(r.nav_usd, 0)} @ {_money(r.last_price, 0)}")
+        return "\n".join(L)
+
+    L.append(f"FSM: {r.state}  | implied: {r.apparent_state}  "
+             f"{'✅ match' if r.state_match else '🚨 mismatch'}  ({_hkt(r.updated_at)})")
+    L.append(f"spot UBTC: ledger {r.ledger_spot_btc:.8f} / real {r.real_spot_btc:.8f}  "
+             f"(diff {r.spot_diff:+.8f})")
+    if r.expected_long_btc > 0 or r.real_long_btc > 0:
+        L.append(f"1x perp long: expected {r.expected_long_btc:.6f} / real {r.real_long_btc:.6f} BTC  "
+                 f"(diff {r.long_diff:+.6f})")
+        L.append(f"  entry {_money(r.long_entry, 0)} · uPnL {_money_signed(r.perp_upl)} · "
+                 f"liq {_money(r.liq_px, 0)} · price→liq {_pct(r.liq_distance)}")
+    if r.real_short_btc > 0:
+        L.append(f"⚠️ perp short present: {r.real_short_btc:.6f} BTC")
+    # naked_stop continuation trigger + current EMA-relative context.
+    if r.naked_entry > 0:
+        gap = (r.naked_stop_trigger / r.last_price - 1.0) if (r.naked_stop_trigger and r.last_price) else None
+        L.append(f"naked_entry {_money(r.naked_entry, 0)} · naked_stop trig {_money(r.naked_stop_trigger, 0)} "
+                 f"({_pct(gap)}) · anchor {'on' if r.has_stop_anchor else 'off'}")
+    # NAV line with day-over-day delta when a prior snapshot exists.
+    nav_delta = (r.nav_usd - r.nav_prev) if r.nav_prev is not None else None
+    L.append(f"NAV {_money(r.nav_usd)}  (equity {_money(r.equity_usd)} + UBTC mkt)"
+             + (f"  Δ {_money_signed(nav_delta)}" if nav_delta is not None else ""))
+    L.append(f"price {_money(r.last_price, 0)}")
+    L.append("")
+    L.append("reconcile:")
+    for f in r.flags:
+        L.append(f"  {f}")
+    return "\n".join(L)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="hl-btc-hodl daily reconcile + report (read-only)")
+    ap.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
+    args = ap.parse_args()
+    config = load_config(args.config)
+    report = reconcile(config)
+    print(render_daily(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
