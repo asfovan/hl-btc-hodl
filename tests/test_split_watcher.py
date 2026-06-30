@@ -138,7 +138,7 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
     assert res["reason"] == "split_hedge_completed"
     # delegated run_once placed the short hedge (a sell open, is_buy False).
     assert "naked_stop_split" in res["report"]
-    assert "'is_buy': False" in res["report"]
+    assert "市价卖" in res["report"]
     # state persisted to HEDGED by run_once.
     reloaded = store.load()
     assert reloaded.strategy.state == "HEDGED"

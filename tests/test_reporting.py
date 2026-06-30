@@ -55,6 +55,22 @@ def test_report_only_tag_and_warnings() -> None:
     assert "⚠️ spot read failed" in out
 
 
+def test_order_audit_lines_are_pretty() -> None:
+    audits = [
+        {"method": "market_close", "kwargs": {"symbol": "BTC", "sz": 1.0}, "dry_run": False},
+        {"method": "market_open", "kwargs": {"symbol": "BTC", "is_buy": False, "sz": 0.00672}, "dry_run": False},
+    ]
+    out = reporting.render(_base(action_note="HEDGE:cross_dn", audits=audits))
+    assert "✅ 本轮 2 笔指令:" in out
+    assert "      ↳ 市价平 1BTC" in out
+    assert "      ↳ 市价卖 0.00672BTC" in out
+
+
+def test_unknown_audit_shape_falls_back_to_raw() -> None:
+    out = reporting.render(_base(audits=[{"weird": "shape"}]))
+    assert "{'weird': 'shape'}" in out  # nothing silently dropped
+
+
 def test_hedged_card_shows_short_leg_and_tp_sl() -> None:
     out = reporting.render(_base(
         state="HEDGED", action_note="HEDGE:cross_dn",

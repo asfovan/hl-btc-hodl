@@ -95,11 +95,42 @@ def _action_label(note: Optional[str]) -> str:
     return _ACTION_ZH.get(key, _ACTION_ZH.get(note, note))
 
 
+def _btc(sz: float) -> str:
+    """Trim trailing zeros: 1.0 -> 1BTC, 0.006720 -> 0.00672BTC."""
+    return f"{float(sz):.6f}".rstrip("0").rstrip(".") + "BTC"
+
+
 def _audit_line(a: Any) -> str:
-    """One order-audit entry, verbatim. Orders are rare (most ticks place none);
-    we keep the raw route dict (method + kwargs{is_buy, sz, ...}) so nothing is lost
-    and downstream reconcile/tests can read the exact intent."""
-    return a if isinstance(a, str) else str(a)
+    """One order-audit entry as a compact Chinese line: `市价卖 0.00672BTC`.
+
+    Falls back to the raw route dict for an unexpected shape so nothing is silently
+    dropped (reconcile / watcher consumers can still read the exact intent)."""
+    if not isinstance(a, dict):
+        return str(a)
+    kw = a.get("kwargs") or {}
+    is_buy = kw.get("is_buy")
+    verb = {
+        "market_open": "市价买" if is_buy else "市价卖",
+        "market_close": "市价平",
+        "spot_market_buy": "现货买",
+        "place_trigger": "挂触发单买" if is_buy else "挂触发单卖",
+        "cancel": "撤单",
+    }.get(a.get("method", ""))
+    if verb is None:
+        return str(a)  # unexpected shape -> raw, nothing lost
+    parts = [verb]
+    sz = next((kw[k] for k in ("sz", "qty_btc_est", "qty") if kw.get(k) is not None), None)
+    if sz is not None:
+        parts.append(_btc(sz))
+    trig = kw.get("trigger_px") or kw.get("triggerPx")
+    if trig:
+        parts.append(f"@{_px(trig)}")
+    oid = a.get("ordId") or a.get("oid") or kw.get("oid")
+    if oid:
+        parts.append(f"oid={oid}")
+    if a.get("skipped"):
+        parts.append(f"跳过({a['skipped']})")
+    return " ".join(parts)
 
 
 def render(snap: dict[str, Any]) -> str:
@@ -166,8 +197,11 @@ def render(snap: dict[str, Any]) -> str:
             (f"续跌{nss * 100:.0f}%开空", ne * (1 - nss) if ne > 0 else None),
         ]))
 
-    for a in snap.get("audits") or []:
-        L.append(f"🧾 {_audit_line(a)}")
+    audits = snap.get("audits") or []
+    if audits:
+        L.append(f"✅ 本轮 {len(audits)} 笔指令:")
+        for a in audits:
+            L.append(f"      ↳ {_audit_line(a)}")
 
     return "\n".join(L)
 

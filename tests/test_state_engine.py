@@ -115,8 +115,8 @@ def test_run_once_report_only_routes_hedge_without_saving(tmp_path) -> None:
 
     assert "📝纸面" in out  # report_only card tag
     assert "下穿EMA开空对冲" in out  # action label for HEDGE:cross_dn
-    assert "market_close" in out
-    assert "market_open" in out
+    assert "市价平" in out  # close the long overlay
+    assert "市价卖" in out  # open the short hedge
     assert client.calls == []
     assert not (tmp_path / "state.json").exists()
 
@@ -230,8 +230,8 @@ def test_split_above_trigger_is_manual_close_reopens_overlay(tmp_path) -> None:
 
     assert "naked_stop_split" not in out
     assert "NAKED_LONG" in out
-    assert "market_open" in out  # overlay re-open
-    assert "'is_buy': True" in out  # a long buy, not a short
+    assert "市价买" in out  # overlay re-open (a long buy)
+    assert "市价卖" not in out  # not a short
 
 
 def test_split_at_trigger_completes_hedge(tmp_path) -> None:
@@ -246,7 +246,7 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
     out = run_once(str(cfg), client=FakeClient(), account=account, signal=signal, now_ms=2000)
 
     assert "naked_stop_split" in out
-    assert "'is_buy': False" in out  # full short hedge opened
+    assert "市价卖" in out  # full short hedge opened (a sell open)
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:
@@ -265,6 +265,6 @@ def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None
     out = run_once(str(cfg), client=client, account=account, signal=signal, now_ms=2000)
 
     assert "维持" in out  # action label for naked_hold
-    assert "market_open" in out
-    assert "'is_buy': True" in out
+    assert "市价买" in out  # overlay re-open (a long buy)
+    assert "市价卖" not in out  # not a short
     assert client.calls == []
