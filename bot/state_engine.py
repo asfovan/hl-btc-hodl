@@ -285,6 +285,11 @@ def run_once(
     store_path = execution.get("state_path") or str(ROOT / "data" / "fsm_state.json")
     store = StateStore(store_path)
     state = store.load() if Path(store_path).exists() else _fresh_from_snapshot(snapshot, signal.last_price)
+    # Persist the live daily EMA21 + close so the dashboard can render EMA21 /
+    # deviation and recompute the cross-down trigger (mirrors hl-btc-lever). As
+    # BotState fields these carry through every replace()/save path below.
+    state.ema_i = signal.ema
+    state.c_i = signal.close
     warnings = _monitor_warnings(state, snapshot)
     audits: list[dict[str, Any]] = []
     decision = Decision(HOLD, "no_new_bar")

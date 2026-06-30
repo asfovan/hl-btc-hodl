@@ -18,6 +18,11 @@ class BotState:
     long_stop_trigger: float = 0.0
     long_stop_qty: float = 0.0
     last_price: float = 0.0
+    # Current daily EMA21 + its close, persisted each tick so the dashboard can
+    # show EMA21 / deviation and recompute the cross-down trigger (mirrors
+    # hl-btc-lever's fs.ema_i / fs.c_i). None on legacy rows written before this.
+    ema_i: float | None = None
+    c_i: float | None = None
     updated_at: str = ""
 
     @classmethod
@@ -43,6 +48,8 @@ class StateStore:
             long_stop_trigger=float(raw.get("long_stop_trigger") or 0.0),
             long_stop_qty=float(raw.get("long_stop_qty") or 0.0),
             last_price=float(raw.get("last_price") or 0.0),
+            ema_i=(float(raw["ema_i"]) if raw.get("ema_i") is not None else None),
+            c_i=(float(raw["c_i"]) if raw.get("c_i") is not None else None),
             updated_at=str(raw.get("updated_at") or ""),
         )
 
