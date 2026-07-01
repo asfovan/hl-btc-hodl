@@ -64,28 +64,21 @@ spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
 ### 2.1 状态图
 
 ```text
-默认 NAKED_LONG
-  spot BTC 底仓不卖
-  + fixed-size 1x BTC perp long overlay(unhedge_2x 执行层)
-  ≈ 2x 多头
+默认态:
+│  1. NAKED_LONG: 持币裸多吃涨
+│  2. unhedge_2x: 额外叠加 fixed 1x perp long ≈ 2x 多头
+├─ a. 价格【下穿】大周期 EMA21
+└─ b. 从 naked_entry【续跌 naked_stop】 (下跌保护)
 
-  ├─ A: 价格下穿日线 EMA21
-  └─ B: 从 naked_entry 续跌 naked_stop
-        ↓
-     平 perp long
-     开 full-size perp short
-        ↓
+⚠️ 以上 a/b 触发任一,均执行:
+〔unhedge_2x:先平 perp long〕+〔开 full perp short(与现货 BTC 等额)〕→ HEDGED 态
 
-HEDGED
-  spot BTC 底仓不卖
-  + full-size BTC perp short
-  净 delta ≈ 0
+HEDGED 态(临时对冲:保护 + 收割):
+├─ a. 从 short_entry【下跌 TP%】   (下跌收割)
+└─ b. 从 hedge_low【反弹 SL%】     (反转确认,摘对冲吃反弹)
 
-  ├─ TP: 从 short_entry 下跌 tp%
-  │      平空，空单利润买 BTC，开 fixed 1x long → NAKED_LONG
-  │
-  └─ SL: 从 hedge_low 反弹 sl%
-         平空，结算盈亏，开 fixed 1x long → NAKED_LONG
+⚠️ 以上 a/b 先触发者走(动作相同),均执行:
+〔平空,USDC>0 则买回 BTC(现货永不卖)〕+〔unhedge_2x:再开 fixed 1x perp long〕→ 默认态
 ```
 
 ### 2.2 动作定义
