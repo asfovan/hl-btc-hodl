@@ -105,13 +105,16 @@ def test_manual_close_above_trigger_skips(tmp_path) -> None:
     config = _runtime(cfg)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient()
-    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    account = FakeAccount(AccountSnapshot(
+        spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0,
+        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+    ))
 
     res = watch_split_once(config, client, account, object(), store,
                            live=True, now_ms=2000, signal=_signal(99.0))
 
     assert res["status"] == "skipped"
-    assert res["reason"] == "manual_close_above_trigger"
+    assert res["reason"] == "manual_close_or_stop_not_filled"
     assert client.calls == []
     # state untouched: still NAKED_LONG with the anchor.
     reloaded = store.load()

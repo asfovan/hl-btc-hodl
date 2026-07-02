@@ -71,24 +71,49 @@ def load_market_signal(
     ema_period: int = 21,
     now_ms: int | None = None,
 ) -> MarketSignal:
+    return load_market_signals(
+        info,
+        symbol=symbol,
+        base_interval=base_interval,
+        ema_interval=ema_interval,
+        ema_period=ema_period,
+        now_ms=now_ms,
+    )[-1]
+
+
+def load_market_signals(
+    info: Any,
+    *,
+    symbol: str = "BTC",
+    base_interval: str = "15m",
+    ema_interval: str = "1d",
+    ema_period: int = 21,
+    now_ms: int | None = None,
+    limit: int = 96,
+) -> list[MarketSignal]:
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    base = _closed_candles(info, symbol, base_interval, 4, now_ms)
+    base = _closed_candles(info, symbol, base_interval, max(limit, 4), now_ms)
     daily = _closed_candles(info, symbol, ema_interval, max(ema_period * 4, 90), now_ms)
     if len(base) < 2:
         raise RuntimeError("not enough closed base candles")
     if len(daily) < ema_period:
         raise RuntimeError("not enough closed EMA candles")
     daily_ema = _ema([_f(r.get("c")) for r in daily], ema_period)
-    prev, cur = base[-2], base[-1]
-    prev_close_ms = int(_f(prev.get("T")))
-    close_ms = int(_f(cur.get("T")))
     mids = info.all_mids()
-    return MarketSignal(
-        bar_open_ms=int(_f(cur.get("t"))),
-        prev_close=_f(prev.get("c")),
-        close=_f(cur.get("c")),
-        prev_ema=_ema_at(daily, daily_ema, prev_close_ms),
-        ema=_ema_at(daily, daily_ema, close_ms),
-        last_price=_f(mids.get(symbol)) or _f(cur.get("c")),
-    )
-
+    current_last = _f(mids.get(symbol)) or _f(base[-1].get("c"))
+    out: list[MarketSignal] = []
+    for idx in range(1, len(base)):
+        prev, cur = base[idx - 1], base[idx]
+        prev_close_ms = int(_f(prev.get("T")))
+        close_ms = int(_f(cur.get("T")))
+        out.append(MarketSignal(
+            bar_open_ms=int(_f(cur.get("t"))),
+            prev_close=_f(prev.get("c")),
+            close=_f(cur.get("c")),
+            prev_ema=_ema_at(daily, daily_ema, prev_close_ms),
+            ema=_ema_at(daily, daily_ema, close_ms),
+            # Historical missed bars decide from their closed OHLC/EMA, but any
+            # live catch-up order must execute at the current market proxy.
+            last_price=current_last,
+        ))
+    return out

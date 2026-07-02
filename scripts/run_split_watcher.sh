@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # hl-btc-hodl split watcher:快轮询实盘 1x 永续多腿是否已被盘中 naked_stop 平掉,
-# 若已平(且价格在止损触发价附近,非手动平仓)则秒级补空——实际补空委托主引擎 run_once,
+# 若已平且存档 stop 订单终态确认触发,则秒级补空——实际补空委托主引擎 run_once,
 # 与 15m 引擎共用同一套 split/记账/落库实现,零语义漂移。
 #
 # 推荐以每分钟 cron(songshu 网关 + 内置 cron,HKT)启动一次,每次运行 ~53s,内部每 5s 轮询。

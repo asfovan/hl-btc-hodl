@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import bot.state_engine as se
 from bot.market_data import MarketSignal
 from bot.state_engine import run_once
 from exchange.hl_account import AccountSnapshot
@@ -96,6 +97,9 @@ class FakeAccount:
 
     def snapshot(self, **kwargs):
         return self.snap
+
+    def order_status(self, oid):
+        return {}
 
 
 def test_run_once_report_only_routes_hedge_without_saving(tmp_path) -> None:
@@ -222,7 +226,10 @@ def test_split_above_trigger_is_manual_close_reopens_overlay(tmp_path) -> None:
     # close, NOT a naked_stop fill. Must NOT open a short; re-opens the 1x long overlay.
     cfg = _config(tmp_path)
     _seed_naked_state(cfg, long_stop_trigger=95.0)
-    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    account = FakeAccount(AccountSnapshot(
+        spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0,
+        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+    ))
     signal = MarketSignal(bar_open_ms=1000, prev_close=99.0, close=99.0,
                           prev_ema=100.0, ema=100.0, last_price=99.0)
 
@@ -247,6 +254,87 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
 
     assert "naked_stop_split" in out
     assert "市价卖" in out  # full short hedge opened (a sell open)
+
+
+def test_live_unhedge_retry_skips_already_closed_short_and_opens_long(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 0.0, "hedge_entry": 100.0, "hedge_low": 90.0},
+            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 0.0, "long_entry": 0.0,
+                       "short_qty": 1.0, "short_entry": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    client = FakeClient()
+    # Previous tick already closed the short; state was not saved.
+    account = FakeAccount(AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, perp_short_qty=0.0))
+    signal = MarketSignal(bar_open_ms=2000, prev_close=94.0, close=95.0,
+                          prev_ema=100.0, ema=100.0, last_price=95.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=3000)
+
+    methods = [name for name, _ in client.calls]
+    assert "market_close" not in methods
+    assert "spot_market_buy" in methods
+    assert "market_open" in methods
+
+
+def test_live_cross_retry_skips_already_closed_long_and_opens_short(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    _seed_naked_state(cfg, long_stop_trigger=95.0)
+    client = FakeClient()
+    # Previous cross-down tick closed the long but failed before opening the short
+    # and before saving state. The old stop is still open, so this is not a
+    # naked_stop split; replaying the missed cross bar must still open the short.
+    account = FakeAccount(AccountSnapshot(
+        spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0,
+        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+    ))
+    signal = MarketSignal(bar_open_ms=2000, prev_close=101.0, close=99.0,
+                          prev_ema=100.0, ema=100.0, last_price=99.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=3000)
+
+    methods = [name for name, _ in client.calls]
+    assert "market_close" not in methods
+    assert ("market_open", {"symbol": "BTC", "is_buy": False, "sz": 1.0}) in client.calls
+
+
+def test_run_once_replays_missed_cross_bar(monkeypatch, tmp_path) -> None:
+    cfg = _config(tmp_path)
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
+                         "hedge_entry": 0.0, "hedge_low": 0.0},
+            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
+                       "long_entry": 100.0, "short_qty": 0.0, "short_entry": 0.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    signals = [
+        MarketSignal(bar_open_ms=2000, prev_close=101.0, close=99.0,
+                     prev_ema=100.0, ema=100.0, last_price=98.0),
+        MarketSignal(bar_open_ms=3000, prev_close=99.0, close=98.0,
+                     prev_ema=100.0, ema=100.0, last_price=98.0),
+    ]
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: signals)
+
+    out = run_once(
+        str(cfg),
+        client=FakeClient(),
+        account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=100.0)),
+        now_ms=4000,
+    )
+
+    assert "missed_bars_replayed:2" in out
+    assert "下穿EMA开空对冲" in out
+    assert "市价平" in out
+    assert "市价卖" in out
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:

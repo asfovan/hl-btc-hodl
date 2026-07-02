@@ -29,14 +29,16 @@
 
 ## 当前现状
 
-2026-06-30(Claude 已验收;灰度运行,尚未接 cron):
+2026-07-02(灰度运行;VPS songshu 已接 15m engine + 1m split watcher):
 
 - 纯状态机逻辑在 `strategy/state_machine.py`;HL 执行已接线于 `bot/state_engine.py` + `bot/hl_order_router.py`,
   受双闸保护(`--execute` 且 `execution.execution_target=mainnet`),并有 `max_order_btc` 灰度下单上限。
 - `data/fsm_state.json` 只存【当前】FSM 状态。每个 LIVE tick 另会向 `data/nav_snapshots.jsonl` append 一行,
   供只读 dashboard 画余额曲线 —— 见下「Dashboard 遥测与风险口径」。
-- cron / 裸仓 watcher **不在本仓接线** —— 由专门的 VPS LIVE AGENT 负责。未经用户明确批准,不要接 cron 或
-  接 mainnet 执行。
+- 本仓已有 `scripts/run_state_engine.sh` 与 `scripts/run_split_watcher.sh`;部署口径为 VPS songshu/no_agent:
+  主引擎每 15m 跑一次,split watcher 每分钟启动、内部 5s 轮询。不要擅自扩大仓位上限、改 cron 频率或新增
+  mainnet 执行入口。
+- 当前 live 仍停在首个 `NAKED_LONG` 灰度态;下一步必须实测 `naked_stop` 平多→补空、以及 `UNHEDGE` 平空→买 UBTC→开多全链路。
 - 任何策略/参数改动必须先在 `binance-backtest` 验证。
 - 主策略文档:`docs/hl-btc-hodl-strategy.md`。
 
@@ -46,12 +48,12 @@
   其中 `nav` = 完整美金 NAV = `equity_usd`(perp `accountValue` + 未质押 free spot USDC)+ UBTC 库存市值。
   append-only、fail-open(写失败只丢一个点,绝不阻断交易)。dashboard 读它画「BTC Stack & Equity」曲线 +
   美金本位 TWR。**保持 append-only**(不要改成 DB / 整文件原子重写)。
-- **USDC 负债账本仅用于回测**(命门)。`bot/coin_accounting.py` 里 `ledger.usdc`(负 = 借入)与 `risk.max_debt_ratio`
-  建模的是 `btc-hodl unhedge_2x` 的币本位仿真。LIVE 的 `_sync_quantities` 只写 `spot_btc / long_qty / short_qty`,
-  **从不写 `ledger.usdc`**,所以实盘恒为 0。HL 统一账户下 2x 那条腿是 **perp(保证金/杠杆)**,不是借 USDC:
-  实盘**不存在 funding debt**。真实账户风险 = perp 杠杆 + 强平价,这也正是 dashboard 为本 bot 显示的内容
-  (NAV / USDC·NAV / 强平价),**而非** Funding/Hidden Debt。若将来让 LIVE 引擎真的维护 `ledger.usdc`,
-  须同步更新 dashboard 契约。
+- **USDC 负债账本是策略镜像/诊断口径,不是 HL 真实借款账**。`bot/coin_accounting.py` 里 `ledger.usdc`
+  与 `risk.max_debt_ratio` 建模的是 `btc-hodl unhedge_2x` 的币本位仿真;LIVE 转移保存状态时会持久化这条
+  paper mirror,所以首个转移后它不保证为 0。HL 统一账户下 2x 那条腿是 **perp 保证金/杠杆**,不是借 USDC;
+  真实风险仍以交易所 snapshot、NAV、强平价/保证金为准。dashboard 不能把 `ledger.usdc` 当真实 Hidden Debt。
+- 不要删除 `data/fsm_state.json`。冷启动会用当前价/当前仓位重建 `naked_entry` 或 `hedge_low`;若在深回撤中重建,
+  保护线会整体漂移,必须人工核锚后再继续实盘。
 
 ## 工作约定
 

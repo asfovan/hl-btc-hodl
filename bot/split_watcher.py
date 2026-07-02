@@ -16,9 +16,9 @@ Design choices (vs the btc-hodl blueprint that re-implements the transition):
   genuine split delegates to the engine (which then writes state + one nav row).
 - Same non-blocking state-engine flock as the 15m cron: a poll that collides
   with the main tick simply skips (never double-trades).
-- Price guard mirrors the engine: if the local long vanished while price is well
-  ABOVE the stop trigger, it was a manual/external close, NOT the stop -> we do
-  not force a hedge; we let the next 15m tick reconcile the overlay.
+- Stop-fill attribution mirrors the engine: if the local long vanished, classify
+  it from the stored stop order (still open/canceled/filled), not from a rebound
+  price heuristic.
 
 Run one poll (default):
     python -m bot.split_watcher --once
@@ -38,7 +38,7 @@ from typing import Any, Dict, Iterator, Optional
 from bot.config import load_config
 from bot.execution_plan import split_fired
 from bot.market_data import load_market_signal
-from bot.state_engine import _build_runtime, _strategy_params, run_once
+from bot.state_engine import _build_runtime, _long_stop_filled, _strategy_params, run_once
 from bot.state_store import StateStore
 from strategy.models import NAKED_LONG
 
@@ -140,14 +140,18 @@ def watch_split_once(
             long_stop_oid=state.long_stop_oid,
         )
 
-    # Price guard mirrors the engine: a real intrabar naked_stop only fires at or
-    # below its trigger. If the local long vanished while price is well above the
-    # trigger, treat it as a manual/external close -> do NOT force a hedge here.
     trigger_px = state.long_stop_trigger or (
         state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
         if state.strategy.naked_entry
         else 0.0
     )
+    if not _long_stop_filled(state, snapshot, account):
+        return _result(
+            "skipped",
+            "manual_close_or_stop_not_filled",
+            long_stop_oid=state.long_stop_oid,
+            trigger_px=trigger_px,
+        )
     signal = signal if signal is not None else load_market_signal(
         info,
         symbol=execution.get("perp_symbol", strat.get("symbol", "BTC")),
@@ -157,13 +161,6 @@ def watch_split_once(
     )
     if signal.last_price <= 0:
         return _result("error", "invalid_proxy_price", last_price=signal.last_price)
-    if trigger_px > 0.0 and signal.last_price > trigger_px * 1.005:
-        return _result(
-            "skipped",
-            "manual_close_above_trigger",
-            last_price=signal.last_price,
-            trigger_px=trigger_px,
-        )
 
     # Split confirmed: delegate the actual hedge/ledger/persist/nav transition to
     # the main engine. We pass the SAME injected runtime + signal so it reuses our

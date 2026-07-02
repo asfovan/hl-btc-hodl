@@ -1,6 +1,6 @@
 # HL BTC-HODL 主策略文档 v0
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / 本地执行计划已对齐 winner / HL spot adapter 与主循环已接入 / NAKED_LONG 多腿灰度已成交**（2026-06-29 23:13 CST）。本仓目标是把 `btc-hodl unhedge_2x`
+> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / HL spot adapter、主循环、split watcher 已接入 / VPS songshu 灰度运行中 / NAKED_LONG 多腿已成交**（更新至 2026-07-02 CST）。本仓目标是把 `btc-hodl unhedge_2x`
 > 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
 > `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
 >
@@ -42,7 +42,7 @@ spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
 | --- | --- | :---: | :---: | ---: | ---: | --- | --- |
 | base 锁定 HODL | 现货裸多 ↔ 全额对冲收割，SHORT 利润买币、现货永不卖 | 否 | 1x 无杠杆 | 2024 NOBEAR `1.5295 BTC / +53.0%`；2023 EX_W6 `1.3901 BTC / +39.0%` | 2024 `-30.4%` / 2023 `-34.4%` | 无 2x 多腿；熊市对冲收割更友好 | 防御基座；不是 `hl-btc-hodl` 当前目标主线 |
 | unhedge_2x 收盘基线 | base + 平空后额外开 1x 永续多；下次 HEDGE 先平多再开空 | 否(收盘·次开) | ≈2x 多头 | 2024 NOBEAR `3.0277 BTC / +202.8% / 5.63x U`；2023 EX_W6 `6.2816 BTC / +528.2% / 41.73x U` | 2024 `-57.4%` / 2023 `-57.4%` | 负债→资不抵债路径；funding 倒贴；急跌慢一拍 | 进攻增强前身 / B-split 对照基线 |
-| ✅ 候选主线 unhedge_2x + naked_stop 盘中触发 | 条件单先平多腿、下一拍补空；本仓需实现 HL spot/UBTC + perp overlay | 是(B-split) | ≈2x | 2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U` | 2024 `-45.6%` / 2023 `-45.6%` | 带熊全程更差；真实 HL 滑点/补空延迟/spot 抵押规则未验收 | 收益口径已对齐 btc-hodl；仍需 HL 执行层和灰度验收 |
+| ✅ 当前灰度主线 unhedge_2x + naked_stop 盘中触发 | 条件单先平多腿、watcher/主引擎补空；HL spot/UBTC + perp overlay 已接入 | 是(B-split) | ≈2x | 2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U` | 2024 `-45.6%` / 2023 `-45.6%` | 带熊全程更差；首个 split/UNHEDGE 真实链路尚未发生 | 收益口径已对齐 btc-hodl；当前 mainnet 小额灰度,未完成全链路验收 |
 
 ---
 
@@ -75,7 +75,7 @@ spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
 
 HEDGED 态(临时对冲:保护 + 收割):
 ├─ a. 从 short_entry【下跌 TP%】   (下跌收割)
-└─ b. 从 hedge_low【反弹 SL%】     (反转确认,摘对冲吃反弹)
+└─ b. 从 hedge_low【最低 15m 收盘价反弹 SL%】 (反转确认,摘对冲吃反弹)
 
 ⚠️ 以上 a/b 先触发者走(动作相同),均执行:
 〔平空,USDC>0 则买回 BTC(现货永不卖)〕+〔unhedge_2x:再开 fixed 1x perp long〕→ 默认态
@@ -112,7 +112,7 @@ HEDGED 态(临时对冲:保护 + 收割):
 | base 周期 | 15m | 状态机评估和执行粒度 | 待回测确认 |
 | EMA 周期 | 1d | 下穿触发对冲 | 待回测确认 |
 | TP | 4% | HEDGED 期空单下跌收割 | 待回测确认 |
-| SL | 3% | HEDGED 期从最低点反弹摘对冲 | 待回测确认 |
+| SL | 3% | HEDGED 期从最低 15m 收盘价反弹摘对冲 | 待回测确认 |
 | naked_stop | 5% | NAKED_LONG 续跌保护 | 待回测确认 |
 | long_overlay_mult | 1.0 | 现货 BTC 等额多腿 | 待回测确认 |
 | rebalance | off | 不做恒定杠杆再平衡 | 设计约束 |
@@ -202,18 +202,25 @@ B-split
 - `exchange/hl_client.py`：签名执行客户端，包含 perp 开平、触发单、`UBTC/USDC` spot IOC 买入；`UBTC/USDC` 会解析到 HL 内部 spot coin `@142`。
 - `exchange/hl_account.py`：读取 spot UBTC/USDC、BTC perp long/short、equity、reduce-only SL 触发单。
 
-生产执行层必须继续解决以下问题后才能接 mainnet：
+当前执行层状态：
 
 | 问题 | 要求 |
 | --- | --- |
-| spot BTC/UBTC 下单 | `spot_market_buy()` adapter/主循环/余额读取已接入；仍需小额实测 |
-| perp long overlay | 本地账本/计划/HL client/主循环已覆盖 NAKED_LONG 固定 1x 多腿；仍需小额实测 |
-| perp short hedge | 本地账本/计划/HL client/主循环已覆盖 HEDGED 全额空腿；仍需小额实测 |
-| reduce-only 保护 | 本地计划已有 `perp_long_stop` 意图；仍需接 HL 条件单/等价保护 |
-| split watcher | 本地 `split_fired/complete_split_hedge` 已覆盖语义；仍需接 HL 持仓轮询和补空执行 |
-| 账户 NAV | spot + perp + cash 不重复、不漏计 |
+| spot BTC/UBTC 下单 | `spot_market_buy()` adapter/主循环/余额读取已接入；live 重试时按真实 free USDC 扫买,不再按纸面 PnL 估算 |
+| perp long overlay | NAKED_LONG 固定 1x 多腿已真实成交一次；缺腿 reconcile 受 `max_order_btc` 保护 |
+| perp short hedge | HEDGED 全额空腿路由已接入；首个真实补空仍待灰度触发 |
+| 多腿幂等 | live 每条腿下单前刷新真实仓位,已完成腿跳过,只补缺口；`market_close` 未成交/挂起会报错 |
+| reduce-only 保护 | NAKED_LONG 会维护一张匹配的 SL 触发单；换态/手动平仓会撤旧单,UNHEDGE 当拍补新 stop |
+| split watcher | 已接同一 `run_once` 实现；长腿消失后按存档 stop 订单终态归因,不再用当前价启发式 |
+| 漏跑处理 | 主引擎会逐根回放本地信号路径并告警 `missed_bars_replayed:N`;live 只执行第一个转移动作,避免一拍补多笔历史单 |
+| 账户 NAV | spot + perp + cash 不重复、不漏计；`nav_snapshots.jsonl` append-only |
 | 风险抵扣 | 确认 HL/统一账户下 spot 与 perp 的保证金抵扣机制 |
-| 灰度验收 | 小额触发一次平多、补空、平空、开多全链路 |
+| 灰度验收 | 仍缺真实触发一次平多→补空→平空→买 UBTC→开多全链路；未完成前不扩大仓位 |
+
+运行纪律：
+
+- 不要删除 `data/fsm_state.json`。冷启动会按当前价格/仓位重建 `naked_entry` 或 `hedge_low`;若在深回撤中重建,保护线会整体漂移,必须人工核锚。
+- `ledger.usdc` 是 `btc-hodl` paper mirror/诊断口径;LIVE 首个转移后可非 0,但它不是 HL 真实借款账。真实风险看交易所 NAV、保证金与强平价。
 
 ---
 
@@ -262,3 +269,12 @@ B-split
 - 随后挂 reduce-only SL 时发现 trigger 价格精度限制，补了 HL wire price 取整；SL 已 resting，订单号 `482912739510`，交易所显示 `trigger=56135.0 / sz=0.00672`。
 - 当前状态：`NAKED_LONG`，现货 `0.0067273081 UBTC`，perp long `0.00672 BTC @59172`，perp short `0`，USDC free 约 `59.7`。本地 `data/fsm_state.json` 已保存对应状态与 SL 锚。
 - 裁决：NAKED_LONG 进攻态真实下单链路已打通；下一次需灰度验证的是 `naked_stop` 触发后的平多与补空 split 流程，以及之后的 `UNHEDGE` 平空买 UBTC 再开多流程。
+
+### 2026-07-02 CST：执行层加固与文档对齐
+
+- `bot/state_engine.py` live 执行改为按真实仓位逐腿幂等:已平的 long/short 不重复平,已开的 short/long 只补缺口;买回 BTC 使用真实 `spot_usdc_free`,不再按纸面 PnL 估算。
+- 漏跑处理改为从 `load_market_signals()` 逐根回放 FSM 判据,避免穿越型下穿信号蒸发;漏跑时报告 `missed_bars_replayed:N`。
+- `naked_stop` split 归因改用存档 stop 订单终态,不再用当前价反弹启发式;手动平仓/stop 未触发时不强行补空。
+- long-stop 维护会撤多余/旧触发单;UNHEDGE live 转回 NAKED_LONG 当拍补保护单,减少 15m 保护空窗。
+- `exchange/hl_client.market_close()` 现在拒绝 resting/未成交/零成交响应,避免把未平仓误当成功。
+- 文档状态改为:VPS songshu 灰度运行中,但首个 split/UNHEDGE 全链路仍未真实发生;完成前不扩大仓位。

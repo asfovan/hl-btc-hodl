@@ -44,6 +44,19 @@ class HyperliquidAccountMonitor:
             return list(self.info.frontend_open_orders(self.address) or [])
         return []
 
+    def order_status(self, oid: int) -> dict[str, Any]:
+        """Best-effort query for one historical/open order status."""
+        for name in ("query_order_by_oid", "order_status"):
+            fn = getattr(self.info, name, None)
+            if fn is None:
+                continue
+            try:
+                row = fn(self.address, int(oid))
+            except TypeError:
+                row = fn(int(oid))
+            return row if isinstance(row, dict) else {"raw": row}
+        return {}
+
     def open_sl_triggers(self, symbol: str, orders: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], ...]:
         rows = orders if orders is not None else self.open_orders()
         out: list[dict[str, Any]] = []
@@ -133,4 +146,3 @@ class HyperliquidAccountMonitor:
             equity_usd=self.equity_usd(user_state, spot),
             long_stops=self.open_sl_triggers(symbol),
         )
-

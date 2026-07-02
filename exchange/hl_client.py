@@ -197,7 +197,10 @@ class HyperliquidHodlClient:
         if sz is not None and sz <= 0.0:
             raise ValueError("sz must be positive")
         resp = self.exchange.market_close(symbol, None if sz is None else self._round_size(symbol, sz), None, float(slippage))
-        return _unwrap_order_response(resp)
+        out = _unwrap_order_response(resp)
+        if out["resting"] or out["executedQty"] is None or _as_float(out["executedQty"]) <= 0.0:
+            raise HlOrderError(f"market_close did not fill: {resp!r}")
+        return out
 
     def place_trigger(
         self,

@@ -117,6 +117,14 @@ def test_spot_market_buy_rejects_unfilled_response() -> None:
         client.spot_market_buy("UBTC/USDC", qty_btc_est=0.05)
 
 
+def test_market_close_rejects_unfilled_response() -> None:
+    exchange = FakeExchange({"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 9}}]}}})
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    with pytest.raises(HlOrderError):
+        client.market_close("BTC", 0.05)
+
+
 def test_perp_and_trigger_methods_delegate_to_exchange() -> None:
     exchange = FakeExchange(_filled())
     client = HyperliquidHodlClient(exchange=exchange)
