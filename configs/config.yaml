@@ -31,6 +31,11 @@ strategy:
 risk:
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
+  # C 方案: live 买 BTC 前预留占 NAV 的此比例 USDC,作 perp 保证金/强平垫。
+  # reserve_usd = usdc_reserve_ratio * NAV; 可买 USDC = free*0.999 - reserve_usd。
+  # <=0 或缺省 = 关闭,等价旧行为。生产默认 0.20,强平垫约 -21%。
+  # 低于约 1/(1+leverage) 可能开不出下一条 perp,live 会告警但不阻断。
+  usdc_reserve_ratio: 0.20
 
 hyperliquid:
   base_url: https://api.hyperliquid.xyz

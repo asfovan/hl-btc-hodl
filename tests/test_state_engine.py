@@ -4,9 +4,11 @@ import json
 from pathlib import Path
 
 import bot.state_engine as se
+from bot.execution_plan import OrderIntent
 from bot.market_data import MarketSignal
 from bot.state_engine import run_once
 from exchange.hl_account import AccountSnapshot
+from strategy.models import StrategyParams
 
 
 def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: float = 100.0) -> None:
@@ -42,6 +44,7 @@ execution:
   perp_symbol: BTC
   state_path: "{state_path}"
   max_order_btc: 2.0
+  leverage: 10
 strategy:
   variant: unhedge_2x
   symbol: BTC
@@ -54,6 +57,7 @@ strategy:
   naked_stop_intrabar: true
 risk:
   max_debt_ratio: 0.60
+  min_notional_usd: 10.0
 hyperliquid:
   base_url: https://api.hyperliquid.xyz
   timeout_seconds: 1
@@ -100,6 +104,200 @@ class FakeAccount:
 
     def order_status(self, oid):
         return {}
+
+
+class SequenceAccount:
+    def __init__(self, snaps: list[AccountSnapshot]) -> None:
+        self.snaps = snaps
+        self.index = 0
+
+    def snapshot(self, **kwargs):
+        if self.index < len(self.snaps):
+            snap = self.snaps[self.index]
+            self.index += 1
+            return snap
+        return self.snaps[-1]
+
+    def order_status(self, oid):
+        return {}
+
+
+def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0,
+              max_order_btc: float = 3.0) -> dict:
+    return {
+        "execution": {
+            "spot_symbol": "UBTC/USDC",
+            "perp_symbol": "BTC",
+            "max_order_btc": max_order_btc,
+            "leverage": 10,
+        },
+        "risk": {
+            "usdc_reserve_ratio": reserve_ratio,
+            "min_notional_usd": min_notional,
+        },
+    }
+
+
+def _event(*intents: OrderIntent):
+    return type("Event", (), {"intents": intents})()
+
+
+def test_reserved_spot_buy_qty_formula_and_disabled_mode() -> None:
+    s = AccountSnapshot(spot_btc=2.0, spot_usdc_free=100.0, equity_usd=200.0)
+
+    qty = se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=0.20), 50.0)
+
+    assert abs(qty - ((100.0 * 0.999 - 0.20 * 300.0) / 50.0)) < 1e-12
+    assert se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=0.20), 0.0) == 0.0
+    assert abs(se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=0.0), 50.0) - (100.0 * 0.999 / 50.0)) < 1e-12
+    assert abs(se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=-1.0), 50.0) - (100.0 * 0.999 / 50.0)) < 1e-12
+    assert se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=2.0), 50.0) == 0.0
+
+
+def test_live_unhedge_spot_buy_reserves_usdc_and_opens_long() -> None:
+    cfg = _live_cfg(reserve_ratio=0.20)
+    price = 100.0
+    buy_snap = AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, equity_usd=120.0)
+    expected_buy = se._reserved_spot_buy_qty(buy_snap, cfg, price)
+    after_buy = AccountSnapshot(
+        spot_btc=1.0 + expected_buy,
+        spot_usdc_free=120.0 - expected_buy * price,
+        equity_usd=120.0 - expected_buy * price,
+    )
+    account = SequenceAccount([
+        AccountSnapshot(spot_btc=1.0, perp_short_qty=1.0),
+        buy_snap,
+        after_buy,
+    ])
+    client = FakeClient()
+
+    se._execute_event_live(
+        _event(
+            OrderIntent("perp_short", "buy", 1.0, reduce_only=True),
+            OrderIntent("spot", "buy", 1.0),
+            OrderIntent("perp_long", "buy", 1.0),
+        ),
+        cfg,
+        client,
+        account,
+        StrategyParams(),
+        price=price,
+    )
+
+    spot_call = next(kw for name, kw in client.calls if name == "spot_market_buy")
+    long_call = next(kw for name, kw in client.calls if name == "market_open" and kw["is_buy"])
+    assert abs(spot_call["qty_btc_est"] - expected_buy) < 1e-12
+    assert abs(long_call["sz"] - after_buy.spot_btc) < 1e-12
+
+
+def test_live_reserved_buy_disabled_matches_full_free_usdc() -> None:
+    cfg = _live_cfg(reserve_ratio=0.0, min_notional=0.0)
+    client = FakeClient()
+
+    se._execute_event_live(
+        _event(OrderIntent("spot", "buy", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, equity_usd=120.0)]),
+        StrategyParams(),
+        price=100.0,
+    )
+
+    spot_call = next(kw for name, kw in client.calls if name == "spot_market_buy")
+    assert abs(spot_call["qty_btc_est"] - (120.0 * 0.999 / 100.0)) < 1e-12
+
+
+def test_live_reserved_buy_skips_when_reserve_consumes_free_usdc() -> None:
+    cfg = _live_cfg(reserve_ratio=1.0)
+    client = FakeClient()
+
+    audit = se._execute_event_live(
+        _event(OrderIntent("spot", "buy", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([AccountSnapshot(spot_btc=1.0, spot_usdc_free=50.0, equity_usd=200.0)]),
+        StrategyParams(),
+        price=100.0,
+    )
+
+    assert [name for name, _ in client.calls] == []
+    assert audit == [se._local_ack("spot_usdc_not_available_or_dust", OrderIntent("spot", "buy", 1.0))]
+
+
+def test_live_reserved_buy_retry_does_not_repeat_after_snapshot_updates() -> None:
+    cfg = _live_cfg(reserve_ratio=0.20, min_notional=10.0)
+    price = 100.0
+    first = AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, equity_usd=120.0)
+    first_qty = se._reserved_spot_buy_qty(first, cfg, price)
+    after_first = AccountSnapshot(
+        spot_btc=1.0 + first_qty,
+        spot_usdc_free=120.0 - first_qty * price,
+        equity_usd=120.0 - first_qty * price,
+    )
+
+    client = FakeClient()
+    se._execute_event_live(
+        _event(OrderIntent("spot", "buy", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([first]),
+        StrategyParams(),
+        price=price,
+    )
+    se._execute_event_live(
+        _event(OrderIntent("spot", "buy", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([after_first]),
+        StrategyParams(),
+        price=price,
+    )
+
+    assert [name for name, _ in client.calls] == ["spot_market_buy"]
+
+
+def test_live_reserved_buy_skips_below_min_notional() -> None:
+    cfg = _live_cfg(reserve_ratio=0.20, min_notional=10.0)
+    client = FakeClient()
+
+    audit = se._execute_event_live(
+        _event(OrderIntent("spot", "buy", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([AccountSnapshot(spot_btc=1.0, spot_usdc_free=49.049049049, equity_usd=100.0)]),
+        StrategyParams(),
+        price=100.0,
+    )
+
+    assert [name for name, _ in client.calls] == []
+    assert audit[0]["kwargs"]["note"] == "spot_usdc_not_available_or_dust"
+
+
+def test_live_open_short_prefunds_spot_buy_with_usdc_reserve() -> None:
+    cfg = _live_cfg(reserve_ratio=0.20)
+    price = 100.0
+    buy_snap = AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, equity_usd=120.0)
+    expected_buy = se._reserved_spot_buy_qty(buy_snap, cfg, price)
+    after_buy = AccountSnapshot(
+        spot_btc=1.0 + expected_buy,
+        spot_usdc_free=120.0 - expected_buy * price,
+        equity_usd=120.0 - expected_buy * price,
+    )
+    client = FakeClient()
+
+    se._execute_event_live(
+        _event(OrderIntent("perp_short", "sell", 1.0)),
+        cfg,
+        client,
+        SequenceAccount([buy_snap, after_buy]),
+        StrategyParams(),
+        price=price,
+    )
+
+    spot_call = next(kw for name, kw in client.calls if name == "spot_market_buy")
+    short_call = next(kw for name, kw in client.calls if name == "market_open" and not kw["is_buy"])
+    assert abs(spot_call["qty_btc_est"] - expected_buy) < 1e-12
+    assert abs(short_call["sz"] - after_buy.spot_btc) < 1e-12
 
 
 def test_run_once_report_only_routes_hedge_without_saving(tmp_path) -> None:
@@ -168,6 +366,34 @@ def test_run_once_live_appends_nav_snapshot(tmp_path) -> None:
     assert rows[0]["ts"] == 2000
     assert rows[0]["nav"] == 500.0 + 1.0 * 99.0
     assert rows[0]["spot_btc"] == 1.0
+
+
+def test_run_once_live_warns_when_usdc_reserve_ratio_too_low(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    text = cfg.read_text(encoding="utf-8").replace(
+        "min_notional_usd: 10.0",
+        "min_notional_usd: 10.0\n  usdc_reserve_ratio: 0.05",
+    )
+    cfg.write_text(text, encoding="utf-8")
+    signal = MarketSignal(
+        bar_open_ms=1000,
+        prev_close=101.0,
+        close=101.0,
+        prev_ema=100.0,
+        ema=100.0,
+        last_price=101.0,
+    )
+
+    out = run_once(
+        str(cfg),
+        execute=True,
+        client=FakeClient(),
+        account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=100.0)),
+        signal=signal,
+        now_ms=2000,
+    )
+
+    assert "usdc_reserve_ratio_too_low_for_perp_margin:0.05" in out
 
 
 def test_run_once_live_guards_large_order(tmp_path) -> None:

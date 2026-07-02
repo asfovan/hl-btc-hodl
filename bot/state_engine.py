@@ -55,6 +55,32 @@ def _fees(cfg: dict[str, Any]) -> FeeConfig:
     )
 
 
+def _usdc_reserve_ratio(cfg: dict[str, Any]) -> float:
+    return max(0.0, _f((cfg.get("risk") or {}).get("usdc_reserve_ratio"), 0.0))
+
+
+def _reserved_spot_buy_qty(s: AccountSnapshot, cfg: dict[str, Any], price: float) -> float:
+    """Return spot BTC buy size after reserving USDC for perp margin."""
+    if price <= 0.0:
+        return 0.0
+    nav = s.equity_usd + s.spot_btc * price
+    spendable = max(0.0, s.spot_usdc_free * 0.999 - _usdc_reserve_ratio(cfg) * nav)
+    return spendable / price
+
+
+def _usdc_reserve_warning(cfg: dict[str, Any]) -> str | None:
+    ratio = _usdc_reserve_ratio(cfg)
+    if ratio <= 0.0:
+        return None
+    leverage = _f((cfg.get("execution") or {}).get("leverage"), 10.0)
+    if leverage <= 0.0:
+        return None
+    min_ratio = 1.0 / (1.0 + leverage)
+    if ratio < min_ratio:
+        return f"usdc_reserve_ratio_too_low_for_perp_margin:{ratio:g}"
+    return None
+
+
 def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float) -> BotState:
     if snapshot.perp_short_qty > 0.0:
         strategy = StrategyState(
@@ -254,7 +280,7 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
         nonlocal bought_spot_this_event
         if bought_spot_this_event:
             return s
-        qty = (s.spot_usdc_free * 0.999 / price) if price > 0.0 else 0.0
+        qty = _reserved_spot_buy_qty(s, cfg, price)
         if not _tradeable_btc(qty, cfg, price):
             return s
         routes = route_intents(
@@ -307,7 +333,7 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
             # Use true free USDC, not the paper PnL estimate. This absorbs real
             # fees/slippage and makes retry after a successful close_short/close_long
             # safe: the second tick buys only what is actually available.
-            qty = (s.spot_usdc_free * 0.999 / price) if price > 0.0 else 0.0
+            qty = _reserved_spot_buy_qty(s, cfg, price)
             if _tradeable_btc(qty, cfg, price):
                 adjusted = OrderIntent("spot", "buy", qty, note="use_live_free_usdc")
                 bought_spot_this_event = True
@@ -502,6 +528,10 @@ def run_once(
     state.ema_i = signal.ema
     state.c_i = signal.close
     warnings = _monitor_warnings(state, snapshot)
+    if live:
+        reserve_warning = _usdc_reserve_warning(cfg)
+        if reserve_warning is not None:
+            warnings.append(reserve_warning)
     audits: list[dict[str, Any]] = []
     decision = Decision(HOLD, "no_new_bar")
     action_note = "no_new_bar"
