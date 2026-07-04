@@ -13,6 +13,7 @@ def test_state_store_roundtrip(tmp_path) -> None:
         long_stop_oid=456,
         long_stop_trigger=95.0,
         long_stop_qty=1.2,
+        bot_spot_oids=[11, 12],
         last_price=95.0,
     )
     store.save(state)
@@ -26,4 +27,5 @@ def test_state_store_roundtrip(tmp_path) -> None:
     assert loaded.last_bar_ms == 123
     assert loaded.long_stop_oid == 456
     assert loaded.long_stop_trigger == 95.0
+    assert loaded.bot_spot_oids == [11, 12]
     assert loaded.last_price == 95.0

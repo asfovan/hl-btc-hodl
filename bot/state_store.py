@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from bot.coin_accounting import HodlLedger
@@ -17,6 +17,9 @@ class BotState:
     long_stop_oid: int | None = None
     long_stop_trigger: float = 0.0
     long_stop_qty: float = 0.0
+    # HL fills do not expose our own client order prefix reliably. Persist bot
+    # spot-buy order ids so automatic cashflow sync can exclude strategy buys.
+    bot_spot_oids: list[int] = field(default_factory=list)
     last_price: float = 0.0
     # Current daily EMA21 + its close, persisted each tick so the dashboard can
     # show EMA21 / deviation and recompute the cross-down trigger (mirrors
@@ -47,6 +50,7 @@ class StateStore:
             long_stop_oid=raw.get("long_stop_oid"),
             long_stop_trigger=float(raw.get("long_stop_trigger") or 0.0),
             long_stop_qty=float(raw.get("long_stop_qty") or 0.0),
+            bot_spot_oids=[int(x) for x in raw.get("bot_spot_oids") or []],
             last_price=float(raw.get("last_price") or 0.0),
             ema_i=(float(raw["ema_i"]) if raw.get("ema_i") is not None else None),
             c_i=(float(raw["c_i"]) if raw.get("c_i") is not None else None),

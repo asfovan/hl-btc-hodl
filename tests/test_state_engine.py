@@ -122,6 +122,18 @@ class SequenceAccount:
         return {}
 
 
+class FillSequenceAccount(SequenceAccount):
+    def __init__(self, snaps: list[AccountSnapshot], fills: list[dict]) -> None:
+        super().__init__(snaps)
+        self.fills = fills
+
+    def user_fills(self, *, start_time: int, end_time: int):
+        return [
+            f for f in self.fills
+            if start_time <= int(f.get("time", 0)) <= end_time
+        ]
+
+
 def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0,
               max_order_btc: float = 3.0) -> dict:
     return {
@@ -506,6 +518,39 @@ def test_live_unhedge_retry_skips_already_closed_short_and_opens_long(tmp_path) 
     assert "market_close" not in methods
     assert "spot_market_buy" in methods
     assert "market_open" in methods
+
+
+def test_run_once_live_remembers_bot_spot_order_and_excludes_cashflow(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 0.0, "hedge_entry": 100.0, "hedge_low": 90.0},
+            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 0.0, "long_entry": 0.0,
+                       "short_qty": 1.0, "short_entry": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    client = FakeClient()
+    # The spot fill has oid=4, matching FakeClient.spot_market_buy(). It is a
+    # strategy buy-back and must not become an external BTC cashflow.
+    fills = [
+        {"time": 2500, "coin": "UBTC", "side": "B", "oid": 4, "hash": "bot",
+         "px": "100", "sz": "0.5"},
+    ]
+    account = FillSequenceAccount(
+        [AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, perp_short_qty=0.0)],
+        fills,
+    )
+    signal = MarketSignal(bar_open_ms=2000, prev_close=94.0, close=95.0,
+                          prev_ema=100.0, ema=100.0, last_price=95.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=3000)
+
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["bot_spot_oids"] == [4]
+    assert not (tmp_path / "cashflows.jsonl").exists()
 
 
 def test_live_cross_retry_skips_already_closed_long_and_opens_short(tmp_path) -> None:

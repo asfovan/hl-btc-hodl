@@ -34,7 +34,8 @@
 - 纯状态机逻辑在 `strategy/state_machine.py`;HL 执行已接线于 `bot/state_engine.py` + `bot/hl_order_router.py`,
   受双闸保护(`--execute` 且 `execution.execution_target=mainnet`),并有 `max_order_btc` 灰度下单上限。
 - `data/fsm_state.json` 只存【当前】FSM 状态。每个 LIVE tick 另会向 `data/nav_snapshots.jsonl` append 一行,
-  供只读 dashboard 画余额曲线 —— 见下「Dashboard 遥测与风险口径」。
+  并把手工 UBTC 现货买卖同步到 `data/cashflows.jsonl`,供只读 dashboard 画余额曲线/计算币本位 TWR ——
+  见下「Dashboard 遥测与风险口径」。
 - 本仓已有 `scripts/run_state_engine.sh` 与 `scripts/run_split_watcher.sh`;部署口径为 VPS songshu/no_agent:
   主引擎每 15m 跑一次,split watcher 每分钟启动、内部 5s 轮询。不要擅自扩大仓位上限、改 cron 频率或新增
   mainnet 执行入口。
@@ -46,8 +47,12 @@
 
 - **NAV 时序**:每个 LIVE tick,`run_once` 向 `data/nav_snapshots.jsonl` append 一行 —— `{ts, nav, spot_btc, state}`,
   其中 `nav` = 完整美金 NAV = `equity_usd`(perp `accountValue` + 未质押 free spot USDC)+ UBTC 库存市值。
-  append-only、fail-open(写失败只丢一个点,绝不阻断交易)。dashboard 读它画「BTC Stack & Equity」曲线 +
-  美金本位 TWR。**保持 append-only**(不要改成 DB / 整文件原子重写)。
+  append-only、fail-open(写失败只丢一个点,绝不阻断交易)。dashboard 读它画「BTC Stack & Equity」曲线,并结合
+  BTC cashflow 计算币本位 TWR。**保持 append-only**(不要改成 DB / 整文件原子重写)。
+- **BTC cashflow 时序**:每个 LIVE tick,`run_once` 扫 HL spot fills,把非 bot 自己订单的 UBTC 买/卖写入
+  `data/cashflows.jsonl`(`amount_btc`:买正卖负)。bot 自己的策略买币通过持久化 spot order oid 排除,避免把
+  策略收益再投资误记成外部注资。每行 `source` 保留 coin/side/fee/oid 等审计字段,便于核验 HL 真实 fill。
+  该文件只用于 dashboard 币本位 TWR 剔除外部流入/流出。
 - **USDC 负债账本是策略镜像/诊断口径,不是 HL 真实借款账**。`bot/coin_accounting.py` 里 `ledger.usdc`
   与 `risk.max_debt_ratio` 建模的是 `btc-hodl unhedge_2x` 的币本位仿真;LIVE 转移保存状态时会持久化这条
   paper mirror,所以首个转移后它不保证为 0。HL 统一账户下 2x 那条腿是 **perp 保证金/杠杆**,不是借 USDC;
@@ -71,6 +76,6 @@
 | `bot/` | 执行引擎(report-only / mainnet 双闸)、配置与状态持久化 |
 | `exchange/` | HL/现货执行适配边界 |
 | `configs/` | 运行时配置模板 |
-| `data/` | 运行时状态(gitignored):`fsm_state.json`(当前 FSM)+ append-only `nav_snapshots.jsonl`(dashboard NAV 遥测) |
+| `data/` | 运行时状态(gitignored):`fsm_state.json`(当前 FSM)+ append-only `nav_snapshots.jsonl`(dashboard NAV 遥测)+ `cashflows.jsonl`(BTC 外部流入/流出) |
 | `docs/` | 设计笔记与回测交接记录 |
 | `tests/` | 状态机与持久化测试 |

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from bot.config import load_config
+from bot.cashflow import sync_spot_cashflows
 from bot.execution_plan import (
     FeeConfig,
     OrderIntent,
@@ -256,6 +257,38 @@ def _local_ack(note: str, intent: OrderIntent | None = None) -> dict[str, Any]:
         "dry_run": False,
         **({"intent": intent.leg} if intent is not None else {}),
     }
+
+
+def _audit_spot_order_oids(audits: list[dict[str, Any]]) -> list[int]:
+    out: list[int] = []
+    for row in audits:
+        if row.get("method") != "spot_market_buy":
+            continue
+        response = row.get("response") or {}
+        oid = response.get("orderId") or response.get("oid")
+        if oid is not None:
+            out.append(int(oid))
+    return out
+
+
+def _remember_bot_spot_oids(state: BotState, oids: list[int], *, limit: int = 500) -> bool:
+    if not oids:
+        return False
+    seen = set(state.bot_spot_oids)
+    changed = False
+    for oid in oids:
+        if oid not in seen:
+            state.bot_spot_oids.append(oid)
+            seen.add(oid)
+            changed = True
+    if len(state.bot_spot_oids) > limit:
+        state.bot_spot_oids = state.bot_spot_oids[-limit:]
+    return changed
+
+
+def _audit_changes_account(audits: list[dict[str, Any]]) -> bool:
+    changing = {"market_open", "market_close", "spot_market_buy"}
+    return any(row.get("method") in changing and row.get("response") for row in audits)
 
 
 def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
@@ -670,6 +703,22 @@ def run_once(
                 state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 store.save(state)
 
+    if live:
+        state_dirty = _remember_bot_spot_oids(state, _audit_spot_order_oids(audits))
+        if _audit_changes_account(audits):
+            try:
+                snapshot = account.snapshot(
+                    symbol=execution.get("perp_symbol", "BTC"),
+                    spot_token="UBTC",
+                )
+                _sync_quantities(state, snapshot)
+                state_dirty = True
+            except Exception as exc:  # noqa: BLE001 - post-trade telemetry must not block
+                warnings.append(f"post-trade snapshot refresh failed (ignored): {exc}")
+        if state_dirty:
+            state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            store.save(state)
+
     mode = "mainnet" if live else "report_only"
     ubtc_value = snapshot.spot_btc * signal.last_price
     # equity_usd = perp accountValue (held margin + perp uPnL) + free spot USDC.
@@ -679,14 +728,32 @@ def run_once(
     # NAV time-series telemetry: append one line per live tick (full USD NAV +
     # UBTC stack) for the dashboard's dense balance curve. Pure telemetry ->
     # fail-open: a write failure loses one point but must never block trading.
+    nav_store_path = execution.get("nav_store") or str(Path(store_path).parent / "nav_snapshots.jsonl")
     if live and nav_usd > 0:
-        nav_store_path = execution.get("nav_store") or str(Path(store_path).parent / "nav_snapshots.jsonl")
         try:
             NavSnapshotStore(nav_store_path).append(
                 ts=now_ms, nav=nav_usd, spot_btc=snapshot.spot_btc, state=state.strategy.state,
             )
         except Exception as exc:  # noqa: BLE001 - telemetry write must not block trading
             warnings.append(f"nav snapshot append failed (ignored): {exc}")
+
+    if live:
+        cashflow_path = execution.get("cashflow_store") or str(Path(store_path).parent / "cashflows.jsonl")
+        lookback_ms = int(_f(execution.get("cashflow_lookback_days"), 3.0) * 24 * 60 * 60 * 1000)
+        try:
+            sync_spot_cashflows(
+                account=account,
+                info=info,
+                cashflow_path=cashflow_path,
+                nav_path=nav_store_path,
+                now_ms=now_ms,
+                spot_symbol=execution.get("spot_symbol", "UBTC/USDC"),
+                spot_token="UBTC",
+                ignored_oids=state.bot_spot_oids,
+                lookback_ms=lookback_ms,
+            )
+        except Exception as exc:  # noqa: BLE001 - cashflow telemetry must not block trading
+            warnings.append(f"cashflow sync failed (ignored): {exc}")
 
     return reporting.render({
         "mode": mode,

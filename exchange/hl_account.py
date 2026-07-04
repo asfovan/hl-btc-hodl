@@ -39,6 +39,16 @@ class HyperliquidAccountMonitor:
     def spot_state(self) -> dict[str, Any]:
         return self.info.spot_user_state(self.address)
 
+    def user_fills(self, *, start_time: int = 0, end_time: int | None = None) -> list[dict[str, Any]]:
+        """Read user fills, preferring the bounded-by-time endpoint when present."""
+        if hasattr(self.info, "user_fills_by_time"):
+            rows = self.info.user_fills_by_time(self.address, int(start_time), end_time)
+        elif hasattr(self.info, "user_fills"):
+            rows = self.info.user_fills(self.address)
+        else:
+            rows = []
+        return list(rows or []) if isinstance(rows, list) else []
+
     def open_orders(self) -> list[dict[str, Any]]:
         if hasattr(self.info, "frontend_open_orders"):
             return list(self.info.frontend_open_orders(self.address) or [])

@@ -8,6 +8,10 @@ execution:
   # Append-only NAV time-series for the dashboard's dense balance curve (one line
   # per live tick). Pure telemetry; written fail-open, never blocks trading.
   nav_store: data/nav_snapshots.jsonl
+  # Append-only BTC-denominated external cashflows for dashboard coin TWR. The
+  # engine auto-syncs manual UBTC spot fills and excludes bot-owned spot orders.
+  cashflow_store: data/cashflows.jsonl
+  cashflow_lookback_days: 3
   # Live hard guard for current full-overlay gray-run. Current spot is ~0.00673 UBTC.
   max_order_btc: 0.01
   leverage: 10
