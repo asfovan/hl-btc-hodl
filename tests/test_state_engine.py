@@ -8,7 +8,7 @@ from bot.execution_plan import OrderIntent
 from bot.market_data import MarketSignal
 from bot.state_engine import run_once
 from exchange.hl_account import AccountSnapshot
-from strategy.models import StrategyParams
+from strategy.models import NAKED_LONG, StrategyParams, StrategyState
 
 
 def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: float = 100.0) -> None:
@@ -627,3 +627,29 @@ def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None
     assert "市价买" in out  # overlay re-open (a long buy)
     assert "市价卖" not in out  # not a short
     assert client.calls == []
+
+
+def test_maintain_naked_overlay_respects_debt_cap() -> None:
+    state = se.BotState.fresh()
+    state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
+    state.ledger.spot_btc = 1.0
+    state.ledger.usdc = -70.0  # 70% debt at price=100, above the default 60% cap.
+    snapshot = AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0)
+    client = FakeClient()
+
+    audit = se._maintain_naked_overlay(
+        state,
+        snapshot,
+        _live_cfg(),
+        client,
+        StrategyParams(),
+        live=True,
+        price=100.0,
+        account=FakeAccount(snapshot),
+    )
+
+    assert client.calls == []
+    assert len(audit) == 1
+    assert audit[0]["kwargs"]["note"] == "debt_cap"
+    assert audit[0]["intent"] == "perp_long"
+    assert audit[0]["debt_ratio"] > audit[0]["max_debt_ratio"]

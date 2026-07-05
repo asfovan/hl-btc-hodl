@@ -249,6 +249,12 @@ def _tradeable_btc(qty: float, cfg: dict[str, Any], price: float) -> bool:
     return min_notional <= 0.0 or price <= 0.0 or qty * price >= min_notional
 
 
+def _ledger_debt_ratio(state: BotState, price: float) -> float | None:
+    if state.ledger.usdc >= 0.0 or state.ledger.spot_btc <= 0.0 or price <= 0.0:
+        return None
+    return (-state.ledger.usdc) / (state.ledger.spot_btc * price)
+
+
 def _local_ack(note: str, intent: OrderIntent | None = None) -> dict[str, Any]:
     return {
         "method": "local_ack",
@@ -511,6 +517,14 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
     missing = desired - snapshot.perp_long_qty
     if desired <= 0.0 or missing <= max(1e-8, desired * 0.01):
         return []
+    max_debt_ratio = _f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60)
+    debt_ratio = _ledger_debt_ratio(state, price)
+    if debt_ratio is not None and debt_ratio > max_debt_ratio:
+        ack = _local_ack("debt_cap", OrderIntent("perp_long", "skip", missing, note="debt_cap"))
+        ack["dry_run"] = not live
+        ack["debt_ratio"] = debt_ratio
+        ack["max_debt_ratio"] = max_debt_ratio
+        return [ack]
     event = type("OverlayEvent", (), {"intents": (OrderIntent("perp_long", "buy", missing),)})()
     audit = _execute_event(event, cfg, client, live=live, price=price, account=account, params=params)
     if live:
