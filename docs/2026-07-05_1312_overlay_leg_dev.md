@@ -55,7 +55,7 @@ OKX 版靠「不同 instrument」天然隔离真值(base=BTC-USDT-SWAP,overlay=B
 |---|---|
 | `strategy/overlay_machine.py` | 复制自 btc-hodl(OverlayState/OverlayParams/OverlayLeg + 价位纯函数 + 状态迁移)。`tp_leg_contracts` 的「张数」在 HL 语境=**BTC size**(szDecimals 粒度),lot_sz 参数传 HL size step |
 | `bot/overlay_leg.py` | HL 编排:每 tick「读真值 → 对账 fill → 维护挂单」,结构镜像 OKX 版(§5 语义逐条对照) |
-| `bot/overlay_watcher.py` | 独立 runner:5s 轮询 + `--once/--loop/--quiet-idle`,**独立 flock**(`/tmp/hl-btc-hodl_overlay.lock`,与 base 引擎无共享状态故不共锁) |
+| `bot/overlay_watcher.py` | 独立 runner:5s 轮询 + `--once/--loop/--quiet-idle`,**两级独立 flock**:cron 包装器自防重叠用 `OVERLAY_WRAPPER_LOCK`(缺省 `/tmp/hl-btc-hodl_overlay_watcher.lock`),Python 内层用 `OVERLAY_WATCHER_LOCK`(缺省 `/tmp/hl-btc-hodl_overlay.lock`)。**两级必须不同文件**——flock 按 open file description 判冲突,共用一个文件时包装器持锁期间内层每拍都拿不到锁,watcher 100% 空转(2026-07-05 验收实测发现并修复,有回归测试守护);与 base 引擎无共享状态故不与其共锁 |
 | `bot/overlay_state.py`(或并入 overlay_leg) | `data/overlay_state.json` 读写:leg 字段 + 订单锚(entry_oid/tp_oids/sl_oid + cloid)+ `realized_usd`;原子写(tmp+replace),模式同 `StateStore` |
 | `data/overlay_nav.jsonl` | 每次维护 tick append overlay 账户 `{ts, account_value, position_szi, state}`(fail-open,只丢点不阻断)——**硬真值曲线**,灰度复盘依据 |
 | `scripts/run_overlay_watcher.sh` | songshu no_agent 每分钟包装(内部 `--loop --poll-seconds 5 --run-seconds 55 --quiet-idle`),模式同 run_split_watcher.sh |
@@ -64,16 +64,28 @@ OKX 版靠「不同 instrument」天然隔离真值(base=BTC-USDT-SWAP,overlay=B
 
 | 方法 | 用途 | HL 语义 |
 |---|---|---|
-| `place_limit_alo(symbol, is_buy, sz, px, cloid)` | entry 买 / TP 卖 | `exchange.order(..., order_type={"limit": {"tif": "Alo"}}, cloid=...)`;Alo=post-only,穿价即拒(§5.4 gap 处理依赖此行为) |
-| `place_trigger(...)` 复用 | SL | 既有方法已是 trigger+isMarket+reduce_only=True;**仅需加可选 `cloid` 参数**(默认 None,不影响 base 调用方) |
-| `cancel_by_cloid(symbol, cloid)`(或统一用既有 `cancel(symbol, oid)`) | 撤单 | 见 §5.3 锚方案定夺 |
+| `place_limit_alo(symbol, is_buy, sz, px, cloid, reduce_only=false)` | entry 买 / TP 卖 | 已新增:`exchange.order(..., order_type={"limit": {"tif": "Alo"}}, cloid=Cloid)`;Alo=post-only,穿价返回 error(§5.4 gap 处理依赖此行为) |
+| `place_trigger(..., cloid=None)` 复用 | SL | 已加可选 `cloid` 参数;仍是 trigger+isMarket+reduce_only=True,默认 None 不影响 base 调用方 |
+| `cancel_by_cloid(symbol, cloid)` | 撤单 | 已新增;SDK 原生 `Exchange.cancel_by_cloid(name, Cloid)` |
 
-**核定项①(实现前必须用 SDK/官方文档核实,不凭记忆)**:`hyperliquid-python-sdk` 的
-`Cloid` 类型与 `order(..., cloid=)` 用法;`frontend_open_orders` 返回行是否含 cloid;
-`cancel_by_cloid` 是否可用。核定结论写进方法 docstring。
+**核定项①(CODEX,2026-07-05)**:`hyperliquid-python-sdk` 已确认:
+`Exchange.order(..., cloid: Optional[Cloid])`、`Exchange.cancel_by_cloid(name, Cloid)`、
+`Info.frontend_open_orders(address)`、`Info.query_order_by_cloid(user, Cloid)` 均存在。
+`Cloid` 必须是 `0x` + 32 个 hex 字符(16 bytes),不能直接传 `hodlOV...` 字符串。
+官方 SDK 只证明 `frontend_open_orders` 方法存在,未给稳定响应 schema 保证;实现按 **oid 主锚**,
+cloid 作为下单/撤单/兜底查询 id,若 open_orders 行不含 cloid 则不得依赖它识别孤儿。
 
-**核定项②**:Alo 单若挂单价穿越对手价,HL 返回的具体错误形态(statuses[0].error 文案),
-`_unwrap_order_response` 会抛 `HlOrderError` —— gap 重挂路径(§5.4)据此写重试判据。
+来源:
+https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/exchange.py
+https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/info.py
+https://github.com/hyperliquid-dex/hyperliquid-python-sdk/blob/master/hyperliquid/utils/types.py
+
+**核定项②(CODEX,2026-07-05)**:HL 官方错误页列出 `badAloPxRejected` =
+post-only 会立即成交时拒单;SDK 响应形态为 `statuses[0].error`,本仓 `_unwrap_order_response`
+已按该字段抛 `HlOrderError`。gap 重挂判据写成「捕获 `HlOrderError`,若错误文本含
+`Alo`/`post-only`/`immediate match`/`badAloPx` 则走降价排队」,不要绑定单一文案。
+
+来源:https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
 
 ## 5. `bot/overlay_leg.py` 编排语义(逐条镜像 OKX 版 + HL 差异)
 
@@ -98,25 +110,36 @@ order_status)+ 主账户 UBTC 只读。本地 JSON 只存元数据(锚点/entry/
 - LONG 且 szi < remaining−tol 且 szi>tol → TP 分批成交,`_tier_fill` 按档归因
   (计划 TP 价入账;**注释点名**审计已知失真:若低档 TP 缺单被跳档成交,归因偏低档价,仅诊断口径);
 - 全平(szi≈0)→ SL vs TP 归因:查 `order_status(sl_oid)` 终态 —— `filled/triggered` → SL;
-  `canceled/rejected` → TP/手动;**查询失败/无法识别 → 本拍不 reset,下拍重试**
+  `canceled/rejected` → TP/手动;**查询失败/无法识别 → 本拍不 reset,下拍重试**;
+  **例外:`sl_oid` 无锚**(SL 挂单一直失败/崩溃丢锚)时等待不会收敛 → 按价位启发式归因
+  (`last ≤ entry` → SL,否则 TP/手动,镜像 OKX 无锚兜底)并正常 reset,告警点名启发式归因
   (归因只影响 paper,但 reset 影响锚点,宁可慢一拍;与 base `_long_stop_filled` 的
   「默认对冲」哲学不同,overlay 全平后无风险敞口,等得起);
 - 归因后 `on_reset(leg, 当前价)`,撤 TP 残单 + SL(前缀/锚双识别)。
 
 ### 5.3 订单锚与识别
 
-首选 **oid 锚 + cloid 前缀兜底**(镜像 OKX 的「锚 id + hodlOV 前缀」双保险):
-cloid 为 128-bit hex,用固定前缀编码 slot(如 `0x484f444c4f56` = "HODLOV" ascii + slot 字节 + 时间戳)。
-若核定项①发现 open_orders 不回传 cloid,则退化为 **oid 锚 + (价位,size,方向) 匹配**兜底,
-并把「孤儿单识别弱化」写进灰度复盘清单。
+首选 **oid 锚 + cloid 兜底**(镜像 OKX 的「锚 id + hodlOV 前缀」双保险,但 HL cloid
+必须符合 SDK 类型):
+cloid 为 `0x` + 32 hex 字符(16 bytes)。编码建议:
+`0x484f444c4f56`("HODLOV" ASCII,6 bytes)+ slot(1 byte)+ timestamp/hash(9 bytes)。
+不能直接传 `hodlOVe...` 字符串。
+
+实现纪律:
+
+- 本地 JSON 主锚存 `oid`(交易所数值 id),同时存 `cloid` 用于 `cancel_by_cloid`/`query_order_by_cloid`;
+- `frontend_open_orders` 行若含 cloid,用 cloid 命名空间识别孤儿;若不含,退化为 **oid 锚 +
+  (价位,size,方向,orderType,reduceOnly) 匹配**兜底;
+- 「open_orders cloid 响应 schema 未被官方稳定文档承诺」写进灰度复盘清单,不得把 cloid 行字段当唯一识别路径。
 
 ### 5.4 entry 维护(FLAT)
 
 - 目标价 `anchor×(1−drop)`;容差闸门同 OKX(px 0.1%、sz 1% 内不动,防高频抖动);
 - 漂移 → **先挂新后撤旧**;撤旧失败 → 撤回新单保留旧锚(entry 无「必须在场」压力,与 SL 相反,
   维持 OKX 版保守顺序);多张 entry 孤儿 → 先清多余;
-- **gap(行情已跌穿触发线)**:Alo 穿价会被拒(核定项②)→ 降到 bid 下方一档挂队,
-  仅真正挂新那一拍发一次 `entry_gap_reprice` 告警(不刷屏),灰度报告单独标记该路径成交偏差;
+- **gap(行情已跌穿触发线)**:Alo 穿价会以 `badAloPxRejected`/post-only immediate-match 类错误拒单
+  (核定项②)→ 降到 bid 下方一档挂队,仅真正挂新那一拍发一次 `entry_gap_reprice` 告警(不刷屏),
+  灰度报告单独标记该路径成交偏差;
 - sizing 见 §6;`< $10 min notional` → 跳过 + warn。
 
 ### 5.5 TP/SL 维护(LONG)
@@ -124,9 +147,10 @@ cloid 为 128-bit hex,用固定前缀编码 slot(如 `0x484f444c4f56` = "HODLOV"
 - TP:未完成档缺单即补(Alo 限价卖,reduce_only=True),价位固定不漂移;已完成档残单撤;
 - SL:`place_trigger(..., tpsl="sl", reduce_only=True, cloid)`,**吸收 OKX 修复文档 F1/F2**——
   size 漂移重挂时「挂新即锚新,撤旧尽力而为;挂新失败保留旧锚」+ 每拍清扫非锚 SL 孤儿。
-  HL 的 reduceOnly 在净持仓下**钳制超额平仓**(触发时最多平到 0,不整单拒绝)→ OKX 的
-  stale-size 拒单尾部在 HL 理论上不存在,但 F1/F2 仍照做(双保险 + 两仓代码同构降低维护成本)。
-  **核定项③**:用小额实单或官方文档确认 HL reduce-only trigger 超额时的钳制行为,结论落注释。
+  **核定项③(CODEX,2026-07-05)**:官方错误页只确认存在 `reduceOnlyRejected` /
+  `reduceOnlyCanceled` 等 reduce-only 拒绝/取消状态,未找到官方文字证明「超额 reduce-only trigger
+  触发时自动 clamp 到当前仓位」。因此初版实现不得依赖 clamp:下单 size 每拍按 live szi 同步,
+  漂移即 F1 重挂,F2 清扫;灰度前仍需小额实单核定超额触发到底是 clamp 还是 reject,结论再补代码注释。
 
 ### 5.6 小额优势(对照 OKX 审计发现 #3)
 
@@ -197,7 +221,7 @@ watcher CLI `--execute` 三者齐备才发真单;否则 dry_run 只出 intent(�
 
 | 审计发现(OKX) | HL 版处理 |
 |---|---|
-| ① stale-size SL 触发可能被拒(long_short 无 reduceOnly) | HL reduceOnly 可用且钳制(核定项③);仍实现 F1 挂新即锚新 + F2 孤儿清扫 |
+| ① stale-size SL 触发可能被拒(long_short 无 reduceOnly) | HL reduceOnly 可用,但超额触发是否 clamp 官方未证实(核定项③);初版不依赖 clamp,仍实现 F1 挂新即锚新 + F2 孤儿清扫 |
 | ② 锚点 tick 高水位 vs 回测 bar 口径漂移 | 同款漂移存在,写进灰度复盘清单(不改实现,两仓口径一致便于对照) |
 | ③ 小额张数 TP 阶梯变形 | HL size 粒度天然解决;仅 $10 min notional 并档规则(§5.6) |
 | ④ 全平归因启发式/手动平仓失真 | 用 order_status 终态归因(§5.2);失败不 reset 等下拍;手动平仓失真保留为注释点名 |
@@ -218,19 +242,22 @@ watcher CLI `--execute` 三者齐备才发真单;否则 dry_run 只出 intent(�
 
 ## 12. 提交拆分(CODEX 按序,每步可回滚)
 
+实现状态(CODEX,2026-07-05):H1/H2/H3/H4 已落地;`pytest tests/` 全绿。
+
 | # | 提交 | 内容 |
 |---|---|---|
-| H1 | `overlay: pure state machine (mirror btc-hodl)` | strategy/overlay_machine.py 复制 + 测试 |
-| H2 | `hl_client: ALO limit orders + trigger cloid (additive)` | §4 新增方法 + 核定项①②结论入 docstring |
-| H3 | `overlay: HL orchestration + fast watcher` | bot/overlay_leg.py + overlay_watcher.py + state/nav 存储 + 测试 |
-| H4 | `overlay: daily report section + cron wrapper + config` | daily_report 增段 + scripts + config 模板(enable=false) |
+| H1 | `overlay: pure state machine (mirror btc-hodl)` | 已实现:`strategy/overlay_machine.py` 复制 + 测试 |
+| H2 | `hl_client: ALO limit orders + trigger cloid (additive)` | 已实现:§4 新增方法 + 核定项①②结论入 docstring |
+| H3 | `overlay: HL orchestration + fast watcher` | 已实现:`bot/overlay_leg.py` + `overlay_watcher.py` + state/nav 存储 + 测试 |
+| H4 | `overlay: daily report section + cron wrapper + config` | 已实现:daily_report 增段 + scripts + config 模板(enable=false) |
 
 ## 13. 灰度上线 runbook(人工执行,不在本次代码范围)
 
 1. 建新 HL 地址 → 写 `configs/.env.overlay` → 注资 USDC(§6 规则,按当时主账户 UBTC 市值计算);
 2. `enable=true` + `execution_target` 保持 mainnet、**不带 --execute** 跑 `--once`:核对 dry intent
    (锚点/触发线/notional/cap);
-3. 核定项③实单验证(最小 size):挂 reduce-only trigger 超额 → 确认钳制;
+3. 核定项③实单验证(最小 size):挂 reduce-only trigger 超额 → 记录 clamp/reject 真实行为,
+   补代码注释后才允许放量;
 4. 带 `--execute` 小额上线;接 songshu cron(每分钟 wrapper);
 5. 复盘清单(跑一段后归档,归档前不上量不改参):maker 成交率、SL 实际滑点 vs §8.6-B、
    锚点 tick vs 回测 bar 口径差、gap 路径成交偏差、margin cap 是否触发、资金费实收 vs COIN-M 代理。
@@ -240,7 +267,8 @@ watcher CLI `--execute` 三者齐备才发真单;否则 dry_run 只出 intent(�
 1. `pytest tests/` 全绿;base 全链路文件 diff 为零(§2 冻结区);
 2. `strategy/overlay_machine.py` 与 btc-hodl 版 diff 仅 docstring;
 3. `hl_client` 既有方法签名/行为零变化(base 回归测试为证);
-4. 三个核定项结论均有出处并落注释;
+4. 核定项①②有 SDK/官方文档出处并落注释;核定项③若无官方出处,必须有小额实单记录与代码注释,
+   未完成前禁止放量;
 5. dry_run 冒烟:`--once` 出 intent 零下单;fake 全链路场景(entry→TP1→SL / entry→TP 全走完)
    状态与锚点推进正确;
 6. F1/F2 行为与 btc-hodl 修复文档语义一致(两仓对照走查)。

@@ -6,7 +6,9 @@ from pathlib import Path
 from bot.config import load_config
 from bot.daily_report import _liq_px, _nav_tail, reconcile, render_daily
 from bot.market_data import MarketSignal
+from bot.overlay_state import OverlayBotState, OverlayOrderAnchors, OverlayStateStore
 from exchange.hl_account import AccountSnapshot
+from strategy.overlay_machine import OverlayLeg, OverlayState
 from tests.test_state_engine import FakeClient, _config
 
 
@@ -24,6 +26,18 @@ class FakeAccount:
 
     def user_state(self):
         return self._user_state
+
+
+class FakeOverlayAccount:
+    def __init__(self, snap: AccountSnapshot, orders=None) -> None:
+        self.snap = snap
+        self.orders = list(orders or [])
+
+    def snapshot(self, **kwargs):
+        return self.snap
+
+    def open_orders(self):
+        return list(self.orders)
 
 
 def _signal(last_price: float, ema: float = 100.0) -> MarketSignal:
@@ -213,3 +227,53 @@ def test_render_never_raises_on_zeros(tmp_path) -> None:
                   signal=_signal(0.0))
     out = render_daily(r)  # must not raise
     assert "daily reconcile" in out
+
+
+def test_overlay_daily_section_reports_invariants(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    _seed_naked(cfg, spot=1.0, long_qty=1.0)
+    config = load_config(str(cfg))
+    overlay_path = tmp_path / "overlay_state.json"
+    config["strategy"]["overlay"] = {
+        "enable": True,
+        "state_path": str(overlay_path),
+        "nav_store": str(tmp_path / "overlay_nav.jsonl"),
+    }
+    OverlayStateStore(overlay_path).save(OverlayBotState(
+        leg=OverlayLeg(state=OverlayState.LONG, anchor=100.0, entry_px=90.0,
+                       notional_usd=900.0, contracts_open=0.01, contracts_remaining=0.01),
+        orders=OverlayOrderAnchors(sl_oid=9),
+        realized_usd=12.5,
+        updated_ms=1,
+    ))
+    snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, equity_usd=120.0)
+    overlay_snap = AccountSnapshot(perp_long_qty=0.01, equity_usd=100.0)
+
+    r = reconcile(config, client=FakeClient(), account=FakeAccount(snap, _user_state(liq="80.0")),
+                  overlay_account=FakeOverlayAccount(overlay_snap, orders=[
+                      {"coin": "BTC", "oid": 9, "cloid": "0x484f444c4f5673" + "0" * 18},
+                  ]),
+                  signal=_signal(100.0))
+    out = render_daily(r)
+
+    assert "overlay(on): LONG" in out
+    assert "✅ overlay invariants ok" in out
+
+
+def test_overlay_daily_section_flags_flat_with_orders(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    _seed_naked(cfg, spot=1.0, long_qty=1.0)
+    config = load_config(str(cfg))
+    overlay_path = tmp_path / "overlay_state.json"
+    config["strategy"]["overlay"] = {"enable": True, "state_path": str(overlay_path)}
+    OverlayStateStore(overlay_path).save(OverlayBotState.fresh(100.0))
+    snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, equity_usd=120.0)
+
+    r = reconcile(config, client=FakeClient(), account=FakeAccount(snap, _user_state(liq="80.0")),
+                  overlay_account=FakeOverlayAccount(AccountSnapshot(equity_usd=100.0), orders=[
+                      {"coin": "BTC", "oid": 1, "cloid": "0x484f444c4f5665" + "0" * 18},
+                  ]),
+                  signal=_signal(100.0))
+
+    assert r.overlay is not None
+    assert any("overlay FLAT has" in f for f in r.overlay.flags)

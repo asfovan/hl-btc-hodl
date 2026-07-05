@@ -90,6 +90,21 @@ def _as_float(value: Any) -> float:
         return 0.0
 
 
+def _coerce_cloid(cloid: Any | None) -> Any | None:
+    """Normalize SDK cloid input.
+
+    hyperliquid-python-sdk exposes `Cloid`, `Exchange.order(..., cloid=...)`,
+    and `Exchange.cancel_by_cloid(...)`; `Cloid` must be `0x` + 32 hex chars.
+    """
+    if cloid is None:
+        return None
+    from hyperliquid.utils.types import Cloid
+
+    if isinstance(cloid, Cloid):
+        return cloid
+    return Cloid.from_str(str(cloid))
+
+
 class HyperliquidHodlClient:
     """Signed HL execution client for the BTC-HODL mirror.
 
@@ -156,7 +171,7 @@ class HyperliquidHodlClient:
             raise ValueError(f"size rounds to zero for {symbol}: {sz}")
         return out
 
-    def _round_price(self, symbol: str, price: float, *, is_buy: bool) -> float:
+    def _round_price(self, symbol: str, price: float, *, is_buy: bool, passive: bool = False) -> float:
         info = getattr(self.exchange, "info", None)
         decimals = 5
         if info is not None:
@@ -174,7 +189,10 @@ class HyperliquidHodlClient:
         if allowed_decimals < 0:
             allowed_decimals = 0
         tick = Decimal(1).scaleb(-allowed_decimals)
-        mode = ROUND_UP if is_buy else ROUND_DOWN
+        if passive:
+            mode = ROUND_DOWN if is_buy else ROUND_UP
+        else:
+            mode = ROUND_UP if is_buy else ROUND_DOWN
         return float((Decimal(str(price)) / tick).to_integral_value(rounding=mode) * tick)
 
     def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01) -> dict[str, Any]:
@@ -210,7 +228,15 @@ class HyperliquidHodlClient:
         trigger_px: float,
         tpsl: str,
         reduce_only: bool = True,
+        cloid: Any | None = None,
     ) -> dict[str, Any]:
+        """Place an HL trigger order.
+
+        `cloid` follows the SDK `Cloid` format (`0x` + 32 hex chars). HL docs
+        expose reduce-only rejection/cancel statuses, but do not document an
+        over-size trigger clamp guarantee; callers should keep SL size synced
+        to the live position instead of relying on exchange-side trimming.
+        """
         if sz <= 0.0:
             raise ValueError("sz must be positive")
         if trigger_px <= 0.0:
@@ -224,6 +250,40 @@ class HyperliquidHodlClient:
             float(trigger_px),
             order_type={"trigger": {"triggerPx": float(trigger_px), "isMarket": True, "tpsl": tpsl}},
             reduce_only=reduce_only,
+            cloid=_coerce_cloid(cloid),
+        )
+        return _unwrap_order_response(resp)
+
+    def place_limit_alo(
+        self,
+        symbol: str,
+        is_buy: bool,
+        sz: float,
+        px: float,
+        *,
+        reduce_only: bool = False,
+        cloid: Any | None = None,
+    ) -> dict[str, Any]:
+        """Place a post-only ALO limit order.
+
+        HL returns an order-response `statuses[0].error` when an ALO would
+        immediately match; `_unwrap_order_response` surfaces that as
+        `HlOrderError`, so callers can handle gap/reprice paths explicitly.
+        """
+        if sz <= 0.0:
+            raise ValueError("sz must be positive")
+        if px <= 0.0:
+            raise ValueError("px must be positive")
+        sz = self._round_size(symbol, sz)
+        px = self._round_price(symbol, px, is_buy=is_buy, passive=True)
+        resp = self.exchange.order(
+            symbol,
+            bool(is_buy),
+            sz,
+            float(px),
+            order_type={"limit": {"tif": "Alo"}},
+            reduce_only=reduce_only,
+            cloid=_coerce_cloid(cloid),
         )
         return _unwrap_order_response(resp)
 
@@ -231,6 +291,17 @@ class HyperliquidHodlClient:
         resp = self.exchange.cancel(symbol, int(oid))
         if not isinstance(resp, dict) or resp.get("status") != "ok":
             raise HlOrderError(f"cancel failed: {resp!r}")
+        data = ((resp.get("response") or {}).get("data") or {})
+        statuses = data.get("statuses") or []
+        if statuses and isinstance(statuses[0], dict) and "error" in statuses[0]:
+            raise HlOrderError(str(statuses[0]["error"]))
+        return resp
+
+    def cancel_by_cloid(self, symbol: str, cloid: Any) -> dict[str, Any]:
+        """Cancel one order by SDK `Cloid` (`0x` + 32 hex chars)."""
+        resp = self.exchange.cancel_by_cloid(symbol, _coerce_cloid(cloid))
+        if not isinstance(resp, dict) or resp.get("status") != "ok":
+            raise HlOrderError(f"cancel_by_cloid failed: {resp!r}")
         data = ((resp.get("response") or {}).get("data") or {})
         statuses = data.get("statuses") or []
         if statuses and isinstance(statuses[0], dict) and "error" in statuses[0]:

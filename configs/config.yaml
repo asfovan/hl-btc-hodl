@@ -31,6 +31,20 @@ strategy:
   naked_stop_intrabar: true
   # This repo intentionally does not run constant-leverage rebalance.
   rebalance_enabled: false
+  overlay:
+    enable: false
+    drop_trigger: 0.10
+    mult: 1.0
+    sl: 0.05
+    tp_ladder: [1.0, 1.5, 2.0]
+    tp_splits: [0.50, 0.25, 0.25]
+    leverage: 5
+    maker_fee: 0.0002
+    taker_fee: 0.0005
+    sl_slip: 0.0005
+    env_path: configs/.env.overlay
+    state_path: data/overlay_state.json
+    nav_store: data/overlay_nav.jsonl
 
 risk:
   max_debt_ratio: 0.60

@@ -33,8 +33,11 @@ from typing import Any, Optional
 
 from bot.config import load_config
 from bot.market_data import load_market_signal
+from bot.overlay_state import OverlayStateStore
 from bot.state_engine import ROOT, _build_runtime, _f, _strategy_params
 from bot.state_store import StateStore
+from exchange.hl_account import HyperliquidAccountMonitor
+from exchange.hl_client import HyperliquidHodlClient
 from strategy.models import HEDGED, LEGACY_NAKED_2X, NAKED_LONG
 
 _TOL_BTC = 1e-4  # spot/overlay reconcile tolerance (BTC); below this = noise.
@@ -106,9 +109,101 @@ class DailyReport:
     has_stop_anchor: bool = False
     updated_at: str = ""
     flags: list[str] = field(default_factory=list)
+    overlay: Optional["OverlayDaily"] = None
+
+
+@dataclass
+class OverlayDaily:
+    enabled: bool
+    has_local: bool
+    state: str = ""
+    anchor: float = 0.0
+    entry_px: float = 0.0
+    remaining: float = 0.0
+    realized_usd: float = 0.0
+    account_value: float = 0.0
+    position_szi: float = 0.0
+    open_order_count: int = 0
+    sl_oid: int | None = None
+    flags: list[str] = field(default_factory=list)
+
+
+def _overlay_cloid(row: dict[str, Any]) -> str:
+    return str(row.get("cloid") or row.get("cloidHex") or row.get("clientOrderId") or row.get("clOrdId") or "")
+
+
+def _is_overlay_order(row: dict[str, Any]) -> bool:
+    cloid = _overlay_cloid(row).lower()
+    # HODLOV ASCII namespace encoded into SDK Cloid (`0x` + 32 hex chars).
+    return cloid.startswith("0x484f444c4f56") or not cloid
+
+
+def _build_overlay_account(config: dict[str, Any]) -> Any | None:
+    overlay_cfg = ((config.get("strategy") or {}).get("overlay") or {})
+    if not overlay_cfg.get("enable", False):
+        return None
+    hl = config.get("hyperliquid", {}) or {}
+    client = HyperliquidHodlClient.from_env(
+        overlay_cfg.get("env_path", "configs/.env.overlay"),
+        base_url=hl.get("base_url", "https://api.hyperliquid.xyz"),
+        timeout_seconds=int(hl.get("timeout_seconds", 10)),
+    )
+    return HyperliquidAccountMonitor(client.exchange.info, client.account_address)
+
+
+def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
+                   symbol: str = "BTC") -> OverlayDaily | None:
+    overlay_cfg = ((config.get("strategy") or {}).get("overlay") or {})
+    state_path = overlay_cfg.get("state_path") or str(ROOT / "data" / "overlay_state.json")
+    state_file = Path(state_path)
+    enabled = bool(overlay_cfg.get("enable", False))
+    if not enabled and not state_file.exists():
+        return None
+
+    local = OverlayStateStore(state_path).load()
+    out = OverlayDaily(enabled=enabled, has_local=local is not None)
+    if local is not None:
+        out.state = local.leg.state.value
+        out.anchor = local.leg.anchor
+        out.entry_px = local.leg.entry_px
+        out.remaining = local.leg.contracts_remaining
+        out.realized_usd = local.realized_usd
+        out.sl_oid = local.orders.sl_oid
+    else:
+        out.flags.append("ℹ️ no local overlay state")
+
+    if overlay_account is None:
+        try:
+            overlay_account = _build_overlay_account(config)
+        except Exception as exc:  # noqa: BLE001 - report fail-open
+            out.flags.append(f"⚠️ overlay account read unavailable:{type(exc).__name__}: {exc}")
+            return out
+    if overlay_account is None:
+        return out
+
+    try:
+        snap = overlay_account.snapshot(symbol=symbol, spot_token="UBTC")
+        orders = [row for row in (overlay_account.open_orders() or []) if str(row.get("coin") or symbol) == symbol]
+    except Exception as exc:  # noqa: BLE001 - report fail-open
+        out.flags.append(f"⚠️ overlay account read failed:{type(exc).__name__}: {exc}")
+        return out
+
+    out.account_value = float(getattr(snap, "equity_usd", 0.0) or 0.0)
+    out.position_szi = float(getattr(snap, "perp_long_qty", 0.0) or 0.0) - float(getattr(snap, "perp_short_qty", 0.0) or 0.0)
+    out.open_order_count = len([row for row in orders if _is_overlay_order(row)])
+    if out.position_szi < -_TOL_BTC:
+        out.flags.append(f"🚨 overlay short position {out.position_szi:.8f} BTC")
+    if out.state == "LONG" and not out.sl_oid:
+        out.flags.append("⚠️ overlay LONG without SL anchor")
+    if out.state == "FLAT" and out.open_order_count > 0:
+        out.flags.append(f"⚠️ overlay FLAT has {out.open_order_count} open orders")
+    if not out.flags:
+        out.flags.append("✅ overlay invariants ok")
+    return out
 
 
 def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None,
+              overlay_account: Any = None,
               signal: Any = None, now_ms: int | None = None,
               liq_warn_pct: float = 0.20) -> DailyReport:
     """Build the read-only reconcile report. Same bootstrap as the engine."""
@@ -147,6 +242,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
             equity_usd=snapshot.equity_usd, nav_usd=nav_usd, nav_prev=nav_prev,
             last_price=last_price, liq_px=liq_px,
             flags=["ℹ️ no local FSM state (engine not cold-started yet) — nothing to reconcile"],
+            overlay=_overlay_daily(config, overlay_account=overlay_account, symbol=symbol),
         )
 
     state = StateStore(store_path).load()
@@ -184,6 +280,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
         liq_distance=liq_distance,
         has_stop_anchor=bool(state.long_stop_oid),
         updated_at=state.updated_at,
+        overlay=_overlay_daily(config, overlay_account=overlay_account, symbol=symbol),
     )
 
     # --- drift triage ---
@@ -246,6 +343,12 @@ def render_daily(r: DailyReport) -> str:
         L.append(r.flags[0])
         L.append(f"real spot {r.real_spot_btc:.8f} UBTC · perp_long {r.real_long_btc:.8f} · "
                  f"NAV {_money(r.nav_usd, 0)} @ {_money(r.last_price, 0)}")
+        if r.overlay is not None:
+            ov = r.overlay
+            L.append(f"overlay({'on' if ov.enabled else 'off'}): {ov.state or 'no local state'} · "
+                     f"szi {ov.position_szi:+.8f} BTC · open_orders {ov.open_order_count}")
+            for flag in ov.flags:
+                L.append(f"  {flag}")
         return "\n".join(L)
 
     L.append(f"FSM: {r.state}  | implied: {r.apparent_state}  "
@@ -269,6 +372,20 @@ def render_daily(r: DailyReport) -> str:
     L.append(f"NAV {_money(r.nav_usd)}  (equity {_money(r.equity_usd)} + UBTC mkt)"
              + (f"  Δ {_money_signed(nav_delta)}" if nav_delta is not None else ""))
     L.append(f"price {_money(r.last_price, 0)}")
+    if r.overlay is not None:
+        ov = r.overlay
+        enabled = "on" if ov.enabled else "off"
+        if ov.has_local:
+            L.append(f"overlay({enabled}): {ov.state} · anchor {_money(ov.anchor, 0)} · "
+                     f"entry {_money(ov.entry_px, 0)} · remain {ov.remaining:.8f} BTC · "
+                     f"realized {_money_signed(ov.realized_usd)}")
+        else:
+            L.append(f"overlay({enabled}): no local state")
+        if ov.account_value or ov.position_szi or ov.open_order_count:
+            L.append(f"  acct {_money(ov.account_value)} · szi {ov.position_szi:+.8f} BTC · "
+                     f"open_orders {ov.open_order_count} · sl_anchor {ov.sl_oid or 'off'}")
+        for flag in ov.flags:
+            L.append(f"  {flag}")
     L.append("")
     L.append("reconcile:")
     for f in r.flags:

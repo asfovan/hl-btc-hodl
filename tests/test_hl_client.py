@@ -47,12 +47,17 @@ class FakeExchange:
         self.calls.append(("market_close", coin, sz, px, slippage))
         return self.response
 
-    def order(self, name, is_buy, sz, limit_px, order_type, reduce_only=False):
-        self.calls.append(("order", name, is_buy, sz, limit_px, order_type, reduce_only))
+    def order(self, name, is_buy, sz, limit_px, order_type, reduce_only=False, cloid=None):
+        self.calls.append(("order", name, is_buy, sz, limit_px, order_type, reduce_only,
+                           None if cloid is None else str(cloid)))
         return self.response
 
     def cancel(self, symbol, oid):
         self.calls.append(("cancel", symbol, oid))
+        return {"status": "ok", "response": {"data": {"statuses": [{"success": True}]}}}
+
+    def cancel_by_cloid(self, symbol, cloid):
+        self.calls.append(("cancel_by_cloid", symbol, str(cloid)))
         return {"status": "ok", "response": {"data": {"statuses": [{"success": True}]}}}
 
 
@@ -95,6 +100,7 @@ def test_trigger_price_rounds_to_hl_wire_precision() -> None:
             56215.0,
             {"trigger": {"triggerPx": 56215.0, "isMarket": True, "tpsl": "sl"}},
             True,
+            None,
         )
     ]
 
@@ -143,6 +149,7 @@ def test_perp_and_trigger_methods_delegate_to_exchange() -> None:
         57000.0,
         {"trigger": {"triggerPx": 57000.0, "isMarket": True, "tpsl": "sl"}},
         True,
+        None,
     )
 
 
@@ -152,6 +159,66 @@ def test_cancel_delegates_to_exchange() -> None:
 
     assert client.cancel("BTC", 123)["status"] == "ok"
     assert exchange.calls == [("cancel", "BTC", 123)]
+
+
+def test_place_limit_alo_delegates_with_cloid_and_passive_rounding() -> None:
+    exchange = FakeExchange({"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 9}}]}}})
+    client = HyperliquidHodlClient(exchange=exchange)
+    cloid = "0x" + "1" * 32
+
+    out = client.place_limit_alo("BTC", True, 0.0067273081, 56215.774999999994, cloid=cloid)
+
+    assert out["resting"] is True and out["orderId"] == 9
+    assert exchange.calls == [
+        (
+            "order",
+            "BTC",
+            True,
+            0.00672,
+            56215.0,
+            {"limit": {"tif": "Alo"}},
+            False,
+            cloid,
+        )
+    ]
+
+
+def test_place_limit_alo_surfaces_rejection_error() -> None:
+    exchange = FakeExchange({"status": "ok", "response": {"data": {"statuses": [{"error": "BadAloPx"}]}}})
+    client = HyperliquidHodlClient(exchange=exchange)
+
+    with pytest.raises(HlOrderError, match="BadAloPx"):
+        client.place_limit_alo("BTC", True, 0.1, 57000.0)
+
+
+def test_place_trigger_accepts_cloid() -> None:
+    exchange = FakeExchange({"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 9}}]}}})
+    client = HyperliquidHodlClient(exchange=exchange)
+    cloid = "0x" + "2" * 32
+
+    client.place_trigger("BTC", False, 0.1, 57000.0, "sl", True, cloid=cloid)
+
+    assert exchange.calls == [
+        (
+            "order",
+            "BTC",
+            False,
+            0.1,
+            57000.0,
+            {"trigger": {"triggerPx": 57000.0, "isMarket": True, "tpsl": "sl"}},
+            True,
+            cloid,
+        )
+    ]
+
+
+def test_cancel_by_cloid_delegates_to_exchange() -> None:
+    exchange = FakeExchange(_filled())
+    client = HyperliquidHodlClient(exchange=exchange)
+    cloid = "0x" + "3" * 32
+
+    assert client.cancel_by_cloid("BTC", cloid)["status"] == "ok"
+    assert exchange.calls == [("cancel_by_cloid", "BTC", cloid)]
 
 
 def test_update_leverage_delegates_to_exchange() -> None:
