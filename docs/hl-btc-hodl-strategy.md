@@ -71,7 +71,7 @@ spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
 └─ b. 从 naked_entry【续跌 naked_stop】 (下跌保护)
 
 ⚠️ 以上 a/b 触发任一,均执行:
-〔unhedge_2x:先平 perp long〕+〔开 full perp short(与现货 BTC 等额)〕→ HEDGED 态
+〔unhedge_2x:先平 perp long(平后 USDC>0 则买回 BTC)〕+〔开 full perp short(与现货 BTC 等额)〕→ HEDGED 态
 
 HEDGED 态(临时对冲:保护 + 收割):
 ├─ a. 从 short_entry【下跌 TP%】   (下跌收割)
@@ -85,9 +85,9 @@ HEDGED 态(临时对冲:保护 + 收割):
 
 | 动作 | 执行语义 | 结果状态 |
 | --- | --- | --- |
-| `HEDGE` | 平固定多腿；开与现货 BTC 等额的空腿 | `HEDGED` |
+| `HEDGE` | 平固定多腿(USDC>0 则买回 BTC)；开与现货 BTC 等额的空腿 | `HEDGED` |
 | `UNHEDGE/TP` | 平空；若有正现金利润则买 BTC；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
-| `UNHEDGE/SL` | 平空；结算盈亏；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
+| `UNHEDGE/SL` | 平空；结算盈亏，USDC>0 则买回 BTC；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
 | `HOLD` | 只更新状态锚点，不调仓 | 当前状态 |
 
 ### 2.3 与 V-D 的核心区别
