@@ -216,6 +216,28 @@ def _build_watcher_runtime(config_path: str):
     return config, client, account, info, StateStore(store_path), live
 
 
+def _build_watcher_runtime_with_retry(config_path: str, *, attempts: int = 3, backoff_seconds: float = 1.0):
+    """Build live HL runtime with bounded retry for transient REST/TLS timeouts.
+
+    Hyperliquid SDK fetches meta/spotMeta during Exchange construction. A single
+    slow TLS/read there used to crash the cron before the watcher loop could
+    catch errors. Keep this fail-open: retry briefly, then let caller skip the
+    current minute without changing state or placing orders.
+    """
+    attempts = max(1, int(attempts))
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return _build_watcher_runtime(config_path), None
+        except Exception as exc:  # noqa: BLE001 - startup must be fail-open for cron
+            last_exc = exc
+            if idx + 1 >= attempts:
+                break
+            time.sleep(max(0.0, float(backoff_seconds)) * (idx + 1))
+    assert last_exc is not None
+    return None, _result("error", f"runtime_init_failed_after_{attempts}_attempts: {type(last_exc).__name__}: {last_exc}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="hl-btc-hodl fast REST split watcher")
     ap.add_argument("--config", default="configs/config.yaml")
@@ -229,9 +251,30 @@ def main() -> int:
         help="与 state_engine 共用的短临界区 flock 文件",
     )
     ap.add_argument("--quiet-idle", action="store_true", help="waiting/skipped 不输出,只输出 completed/error")
+    ap.add_argument(
+        "--runtime-retries",
+        type=int,
+        default=int(os.environ.get("SPLIT_WATCHER_RUNTIME_RETRIES", "3")),
+        help="HL runtime 初始化失败时的短重试次数;仍失败则跳过本轮并返回 rc=0",
+    )
+    ap.add_argument(
+        "--runtime-backoff-seconds",
+        type=float,
+        default=float(os.environ.get("SPLIT_WATCHER_RUNTIME_BACKOFF_SECONDS", "1.0")),
+        help="HL runtime 初始化重试递增退避基数秒数",
+    )
     args = ap.parse_args()
 
-    config, client, account, info, store, live = _build_watcher_runtime(args.config)
+    runtime, init_error = _build_watcher_runtime_with_retry(
+        args.config,
+        attempts=args.runtime_retries,
+        backoff_seconds=args.runtime_backoff_seconds,
+    )
+    if runtime is None:
+        assert init_error is not None
+        print(format_result(init_error), flush=True)
+        return 0
+    config, client, account, info, store, live = runtime
     start = time.monotonic()
     while True:
         with nonblocking_lock(args.state_lock) as locked:

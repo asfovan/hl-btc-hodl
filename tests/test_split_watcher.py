@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from bot.market_data import MarketSignal
+import bot.split_watcher as split_watcher
 from bot.split_watcher import watch_split_once
 from bot.state_store import StateStore
 from exchange.hl_account import AccountSnapshot
@@ -160,3 +161,50 @@ def test_no_local_state_skips(tmp_path) -> None:
     assert res["status"] == "skipped"
     assert res["reason"] == "no_local_state"
     assert client.calls == []
+
+
+def test_runtime_init_retries_then_succeeds(monkeypatch) -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+    runtime = ({"execution": {}}, object(), object(), object(), object(), True)
+
+    def flaky_build(config_path: str):
+        assert config_path == "configs/config.yaml"
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise TimeoutError("temporary HL timeout")
+        return runtime
+
+    monkeypatch.setattr(split_watcher, "_build_watcher_runtime", flaky_build)
+    monkeypatch.setattr(split_watcher.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    got_runtime, err = split_watcher._build_watcher_runtime_with_retry(
+        "configs/config.yaml", attempts=3, backoff_seconds=0.5
+    )
+
+    assert got_runtime == runtime
+    assert err is None
+    assert calls["n"] == 3
+    assert sleeps == [0.5, 1.0]
+
+
+def test_runtime_init_failure_is_fail_open_error(monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def broken_build(_config_path: str):
+        calls["n"] += 1
+        raise TimeoutError("HL still down")
+
+    monkeypatch.setattr(split_watcher, "_build_watcher_runtime", broken_build)
+    monkeypatch.setattr(split_watcher.time, "sleep", lambda _seconds: None)
+
+    got_runtime, err = split_watcher._build_watcher_runtime_with_retry(
+        "configs/config.yaml", attempts=2, backoff_seconds=0.0
+    )
+
+    assert got_runtime is None
+    assert err is not None
+    assert err["status"] == "error"
+    assert "runtime_init_failed_after_2_attempts" in err["reason"]
+    assert "TimeoutError: HL still down" in err["reason"]
+    assert calls["n"] == 2
