@@ -148,6 +148,15 @@ def _is_overlay_order(row: dict[str, Any]) -> bool:
     return cloid.startswith("0x484f444c455448") or cloid.startswith("0x484f444c4f56")
 
 
+def _overlay_order_slot(row: dict[str, Any]) -> str:
+    cloid = _overlay_cloid(row).lower()
+    slots = {"65": "entry", "30": "tp1", "31": "tp2", "32": "tp3", "73": "sl"}
+    for prefix in ("0x484f444c455448", "0x484f444c4f56"):
+        if cloid.startswith(prefix):
+            return slots.get(cloid[len(prefix):len(prefix) + 2], "")
+    return ""
+
+
 def _build_overlay_account(config: dict[str, Any]) -> Any | None:
     _client, account, _info = _build_runtime(config, None, None)
     return account
@@ -205,7 +214,10 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
 
     out.account_value = float(getattr(snap, "equity_usd", 0.0) or 0.0)
     out.position_szi = float(getattr(snap, "perp_long_qty", 0.0) or 0.0) - float(getattr(snap, "perp_short_qty", 0.0) or 0.0)
-    out.open_order_count = len([row for row in orders if _is_overlay_order(row)])
+    owned_orders = [row for row in orders if _is_overlay_order(row)]
+    unknown_orders = [row for row in orders if not _is_overlay_order(row)]
+    slots = [_overlay_order_slot(row) for row in owned_orders]
+    out.open_order_count = len(owned_orders)
     out.account_mode = str(getattr(snap, "account_mode", "") or "unknown")
     out.usdc_available_after_maintenance = float(
         getattr(snap, "spot_usdc_available_after_maintenance", 0.0) or 0.0
@@ -236,8 +248,17 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         out.flags.append(f"🚨 overlay short position {out.position_szi:.8f} {symbol}")
     if out.state == "LONG" and not out.sl_oid:
         out.flags.append("⚠️ overlay LONG without SL anchor")
-    if out.state == "FLAT" and out.open_order_count > 0:
-        out.flags.append(f"⚠️ overlay FLAT has {out.open_order_count} open orders")
+    if out.state == "FLAT":
+        entry_count = slots.count("entry")
+        non_entry_count = len([slot for slot in slots if slot != "entry"])
+        if entry_count > 1:
+            out.flags.append(f"⚠️ overlay FLAT has duplicate entries:{entry_count}")
+        if non_entry_count > 0:
+            out.flags.append(f"⚠️ overlay FLAT has exit orders:{non_entry_count}")
+    elif out.state == "LONG" and "entry" in slots:
+        out.flags.append("⚠️ overlay LONG still has entry order")
+    if unknown_orders:
+        out.flags.append(f"🚨 unknown/manual {symbol} orders:{len(unknown_orders)}")
     if out.reserve_shortfall_usd > 0.0:
         out.flags.append(f"⚠️ overlay USDC reserve shortfall ${out.reserve_shortfall_usd:.2f}")
     if not out.flags:

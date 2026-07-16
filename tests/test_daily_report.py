@@ -283,8 +283,37 @@ def test_overlay_daily_section_flags_flat_with_orders(tmp_path) -> None:
                       account_mode="unified", unified_account_ratio=0.01,
                   ), orders=[
                       {"coin": "ETH", "oid": 1, "cloid": "0x484f444c45544865" + "0" * 16},
+                      {"coin": "ETH", "oid": 2, "cloid": "0x484f444c45544865" + "1" * 16},
                   ]),
                   signal=_signal(100.0))
 
     assert r.overlay is not None
-    assert any("overlay FLAT has" in f for f in r.overlay.flags)
+    assert any("duplicate entries" in f for f in r.overlay.flags)
+
+
+def test_overlay_daily_flat_allows_one_owned_entry(tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    _seed_naked(cfg, spot=1.0, long_qty=1.0)
+    config = load_config(str(cfg))
+    overlay_path = tmp_path / "eth_overlay_state.json"
+    config["strategy"]["overlay"] = {"enable": True, "symbol": "ETH", "state_path": str(overlay_path)}
+    OverlayStateStore(overlay_path).save(OverlayBotState.fresh(2000.0))
+    snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, equity_usd=120.0)
+    overlay_snap = AccountSnapshot(
+        symbol="ETH", equity_usd=100.0,
+        spot_usdc_available_after_maintenance=1000.0,
+        account_mode="unified", unified_account_ratio=0.01,
+    )
+
+    r = reconcile(
+        config,
+        client=FakeClient(),
+        account=FakeAccount(snap, _user_state(liq="80.0")),
+        overlay_account=FakeOverlayAccount(overlay_snap, orders=[
+            {"coin": "ETH", "oid": 1, "cloid": "0x484f444c45544865" + "0" * 16},
+        ]),
+        signal=_signal(100.0),
+    )
+
+    assert r.overlay is not None
+    assert r.overlay.flags == ["✅ overlay invariants ok"]
