@@ -50,6 +50,8 @@ def test_execute_routes_dry_run_and_live_fake() -> None:
     assert dry == [
         {
             "method": "market_open",
+            "intent": "perp_short",
+            "side": "sell",
             "kwargs": {"symbol": "BTC", "is_buy": False, "sz": 0.5},
             "local_only": False,
             "requires_spot_adapter": False,

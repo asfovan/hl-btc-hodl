@@ -58,8 +58,6 @@ def _seed_naked(cfg: Path, *, spot=1.0, long_qty=1.0, naked_entry=100.0,
     state_path.write_text(json.dumps({
         "strategy": {"state": "NAKED_LONG", "naked_entry": naked_entry,
                      "hedge_entry": 0.0, "hedge_low": 0.0},
-        "ledger": {"spot_btc": spot, "usdc": 0.0, "long_qty": long_qty,
-                   "long_entry": naked_entry, "short_qty": 0.0, "short_entry": 0.0},
         "last_bar_ms": 1000, "long_stop_oid": long_stop_oid,
         "long_stop_trigger": long_stop_trigger, "long_stop_qty": long_qty,
         "last_price": naked_entry, "updated_at": "2026-06-30T07:00:00+00:00",
@@ -137,16 +135,17 @@ def test_reconciled_emits_positive_heartbeat(tmp_path) -> None:
 
 # --- drift triage paths ---------------------------------------------------------
 
-def test_spot_drift_flagged(tmp_path) -> None:
+def test_daily_report_uses_real_spot_without_local_ledger_comparison(tmp_path) -> None:
     cfg = _config(tmp_path, execution_target="mainnet")
     _seed_naked(cfg, spot=1.0, long_qty=1.0)
     config = load_config(str(cfg))
-    # real spot 0.5 vs ledger 1.0 -> spot drift; overlay expected tracks REAL spot.
     snap = AccountSnapshot(spot_btc=0.5, perp_long_qty=0.5, perp_long_entry=100.0, equity_usd=60.0)
     r = reconcile(config, client=FakeClient(),
                   account=FakeAccount(snap, _user_state(liq="80.0")),
                   signal=_signal(100.0))
-    assert any("spot drift" in f for f in r.flags)
+    assert r.real_spot_btc == 0.5
+    assert not any("spot drift" in f for f in r.flags)
+    assert "spot UBTC (exchange): 0.50000000" in render_daily(r)
 
 
 def test_overlay_drift_flagged(tmp_path) -> None:
@@ -265,6 +264,8 @@ def test_overlay_daily_section_reports_invariants(tmp_path) -> None:
 
     assert "overlay(on): LONG" in out
     assert "✅ overlay invariants ok" in out
+    assert r.overlay is not None
+    assert r.overlay.reserve_required_usd == 12.0
 
 
 def test_overlay_daily_section_flags_flat_with_orders(tmp_path) -> None:

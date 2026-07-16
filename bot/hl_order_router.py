@@ -89,6 +89,8 @@ def execute_routes(client: Any, routes: Iterable[RoutedOrder], *, dry_run: bool 
     for route in routes:
         row = {
             "method": route.method,
+            "intent": route.intent.leg,
+            "side": route.intent.side,
             "kwargs": dict(route.kwargs),
             "local_only": route.local_only,
             "requires_spot_adapter": route.requires_spot_adapter,

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from bot.main_heartbeat import MainEngineHeartbeat, MainEngineHeartbeatStore
-from bot.overlay_leg import maintain_overlay, run_once
+from bot.overlay_leg import _entry_risk_gate, maintain_overlay, run_once
 from bot.overlay_state import OverlayBotState, OverlayStateStore
 from strategy.overlay_machine import OverlayState
 
@@ -130,6 +130,7 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
         },
         "risk": {"min_notional_usd": 10.0},
         "strategy": {
+            "variant": "unhedge_2x",
             "symbol": "BTC",
             "overlay": {
                 "enable": enable,
@@ -344,6 +345,29 @@ def test_unified_reserve_shortfall_cancels_entry(tmp_path) -> None:
     )
     assert res.status == "frozen"
     assert any("reserve shortfall" in warning for warning in res.warnings)
+
+
+def test_canonical_unhedge_long_releases_next_short_margin_reserve(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    btc = Snap(
+        spot_btc=0.0069,
+        perp_long_qty=0.0069,
+        perp_long_entry=64_000.0,
+        spot_usdc_available_after_maintenance=30.0,
+    )
+    eth = Snap(account_mode="unified")
+    gate = _entry_risk_gate(
+        cfg,
+        cfg["strategy"]["overlay"],
+        btc,
+        eth,
+        btc_price=64_000.0,
+        order_notional=44.16,
+        heartbeat=None,
+    )
+    assert gate.btc_short_reserve_usd == 0.0
+    assert abs(gate.total_required_usd - 18.832) < 1e-12
+    assert gate.allowed is True
 
 
 def test_pm_ratio_missing_is_fail_closed_for_entry(tmp_path) -> None:

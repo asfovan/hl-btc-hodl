@@ -78,33 +78,31 @@ def decide(
     return Decision(HOLD, f"unknown_state:{state.state}")
 
 
-def apply_fill(state: StrategyState, action: str, fill_px_base: float, slip: float = 0.0005) -> tuple[StrategyState, float]:
-    """Return the FSM state after an executed transition and the slipped fill price."""
-    if not _finite_positive(fill_px_base):
-        return state, fill_px_base
+def apply_fill(state: StrategyState, action: str, fill_price: float) -> tuple[StrategyState, float]:
+    """Return the FSM state after a transition using an exchange-confirmed fill."""
+    if not _finite_positive(fill_price):
+        return state, fill_price
 
     if action == HEDGE:
-        px_fill = fill_px_base * (1.0 - slip)
         return (
             StrategyState(
                 state=HEDGED,
                 naked_entry=state.naked_entry,
-                hedge_entry=px_fill,
-                hedge_low=px_fill,
+                hedge_entry=fill_price,
+                hedge_low=fill_price,
             ),
-            px_fill,
+            fill_price,
         )
 
     if action == UNHEDGE:
-        px_fill = fill_px_base * (1.0 + slip)
         return (
             StrategyState(
                 state=NAKED_LONG,
-                naked_entry=px_fill,
+                naked_entry=fill_price,
                 hedge_entry=0.0,
                 hedge_low=0.0,
             ),
-            px_fill,
+            fill_price,
         )
 
-    return state, fill_px_base
+    return state, fill_price

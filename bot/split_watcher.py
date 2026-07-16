@@ -8,7 +8,7 @@ narrow: it only shortens the detection latency. While the bot is NAKED_LONG with
 a stored long-stop anchor, it polls the real HL perp position; the moment the
 long leg is gone (stop fired intrabar), it delegates to the SAME `run_once`
 path the 15m engine uses, so there is exactly one implementation of the
-hedge/ledger/persist transition (zero semantic drift vs the main engine).
+hedge/persist transition (zero semantic drift vs the main engine).
 
 Design choices (vs the btc-hodl blueprint that re-implements the transition):
 - We never re-derive the hedge here. Detection only -> delegate to `run_once`.
@@ -40,7 +40,7 @@ from bot.execution_plan import VARIANT_UNHEDGE_2X, split_fired
 from bot.market_data import load_market_signal
 from bot.state_engine import _build_runtime, _long_stop_filled, _strategy_params, _variant, run_once
 from bot.state_store import StateStore
-from strategy.models import NAKED_LONG
+from strategy.models import HEDGED, NAKED_LONG
 
 DEFAULT_STATE_LOCK = "/tmp/hl-btc-hodl_state_engine.lock"
 
@@ -118,9 +118,7 @@ def watch_split_once(
     state = store.load()
     if state.strategy.state != NAKED_LONG:
         return _result("skipped", "not_naked_long", state=state.strategy.state)
-    if state.ledger.long_qty <= 0.0:
-        return _result("skipped", "no_local_long")
-    if not state.long_stop_oid:
+    if not state.long_stop_oid or state.long_stop_qty <= 0.0:
         return _result("skipped", "no_long_stop_anchor")
 
     symbol = execution.get("perp_symbol", "BTC")
@@ -129,9 +127,9 @@ def watch_split_once(
 
     if not split_fired(
         state.strategy,
-        state.ledger,
         snapshot.perp_long_qty,
-        has_anchor=bool(state.long_stop_oid),
+        long_stop_oid=state.long_stop_oid,
+        long_stop_qty=state.long_stop_qty,
         tol_btc=tol_btc,
     ):
         return _result(
@@ -164,7 +162,7 @@ def watch_split_once(
     if signal.last_price <= 0:
         return _result("error", "invalid_proxy_price", last_price=signal.last_price)
 
-    # Split confirmed: delegate the actual hedge/ledger/persist/nav transition to
+    # Split confirmed: delegate the actual hedge/persist/nav transition to
     # the main engine. We pass the SAME injected runtime + signal so it reuses our
     # already-fetched snapshot path and there is one implementation of the split.
     report = run_once(
@@ -175,6 +173,22 @@ def watch_split_once(
         signal=signal,
         now_ms=now_ms,
     )
+    final_state = store.load()
+    final_snapshot = account.snapshot(symbol=symbol, spot_token="UBTC")
+    tol = max(1e-5, final_snapshot.spot_btc * 0.002)
+    if (
+        final_state.strategy.state != HEDGED
+        or final_snapshot.perp_long_qty > tol
+        or abs(final_snapshot.perp_short_qty - final_snapshot.spot_btc) > tol
+    ):
+        return _result(
+            "error",
+            "split_delegate_not_committed",
+            fsm_state=final_state.strategy.state,
+            spot_btc=final_snapshot.spot_btc,
+            perp_long_qty=final_snapshot.perp_long_qty,
+            perp_short_qty=final_snapshot.perp_short_qty,
+        )
     return _result(
         "completed",
         "split_hedge_completed",

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -11,7 +12,6 @@ from typing import Any
 from bot.config import load_config
 from bot.cashflow import sync_spot_cashflows
 from bot.execution_plan import (
-    FeeConfig,
     OrderIntent,
     VARIANT_BASE,
     VARIANT_UNHEDGE_2X,
@@ -28,7 +28,7 @@ from bot.state_store import BotState, NavSnapshotStore, StateStore
 from exchange.hl_account import AccountSnapshot, HyperliquidAccountMonitor
 from exchange.hl_client import HyperliquidHodlClient
 from strategy.models import HEDGE, HOLD, HEDGED, NAKED_LONG, UNHEDGE, Decision, StrategyParams, StrategyState
-from strategy.state_machine import decide, update_hedge_low
+from strategy.state_machine import apply_fill, decide, update_hedge_low
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -73,15 +73,6 @@ def _strategy_params(cfg: dict[str, Any]) -> StrategyParams:
     )
 
 
-def _fees(cfg: dict[str, Any]) -> FeeConfig:
-    execution = cfg.get("execution", {}) or {}
-    return FeeConfig(
-        slip=_f(execution.get("slip"), 0.0005),
-        perp_fee=_f(execution.get("perp_fee"), 0.0005),
-        spot_fee=_f(execution.get("spot_fee"), 0.0010),
-    )
-
-
 def _usdc_reserve_ratio(cfg: dict[str, Any]) -> float:
     return max(0.0, _f((cfg.get("risk") or {}).get("usdc_reserve_ratio"), 0.0))
 
@@ -120,17 +111,8 @@ def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float, *, variant: st
         strategy = StrategyState(state=NAKED_LONG, naked_entry=price)
     state = BotState.fresh()
     state.strategy = strategy
-    _sync_quantities(state, snapshot)
     state.last_price = price
     return state
-
-
-def _sync_quantities(state: BotState, snapshot: AccountSnapshot) -> None:
-    state.ledger.spot_btc = snapshot.spot_btc
-    state.ledger.long_qty = snapshot.perp_long_qty
-    state.ledger.long_entry = snapshot.perp_long_entry if snapshot.perp_long_qty > 0 else 0.0
-    state.ledger.short_qty = snapshot.perp_short_qty
-    state.ledger.short_entry = snapshot.perp_short_entry if snapshot.perp_short_qty > 0 else 0.0
 
 
 def _position_invariant_errors(
@@ -265,19 +247,6 @@ def _base_interval_ms(cfg: dict[str, Any]) -> int:
     return 15 * 60_000
 
 
-def _guard_routes(routes, cfg: dict[str, Any], *, live: bool) -> None:
-    if not live:
-        return
-    execution = cfg.get("execution", {}) or {}
-    max_order_btc = _f(execution.get("max_order_btc"), 0.001)
-    if max_order_btc <= 0:
-        raise ValueError("execution.max_order_btc must be positive for live execution")
-    for route in routes:
-        qty = _f(route.kwargs.get("sz") or route.kwargs.get("qty_btc_est"))
-        if qty > max_order_btc:
-            raise RuntimeError(f"route {route.method} qty {qty:.8f} BTC exceeds max_order_btc {max_order_btc:.8f}")
-
-
 def _build_runtime(cfg: dict[str, Any], client: Any | None, account: Any | None):
     if client is None:
         execution = cfg.get("execution", {}) or {}
@@ -302,8 +271,7 @@ def _drop_dust_spot_buys(routes, cfg: dict[str, Any], price: float):
 
     HL rejects spot orders below `min_notional_usd`; a dust UNHEDGE buy-back
     would otherwise crash the loop. Only the optional spot buy is dropped, never
-    a structural perp leg. The skipped BTC self-heals: `_sync_quantities` resets
-    `spot_btc` from the live snapshot on the next run.
+    a structural perp leg. The next run sizes again from the live snapshot.
     """
     min_notional = _f((cfg.get("risk") or {}).get("min_notional_usd"), 0.0)
     if min_notional <= 0.0 or price <= 0.0:
@@ -329,10 +297,10 @@ def _tradeable_btc(qty: float, cfg: dict[str, Any], price: float) -> bool:
     return min_notional <= 0.0 or price <= 0.0 or qty * price >= min_notional
 
 
-def _ledger_debt_ratio(state: BotState, price: float) -> float | None:
-    if state.ledger.usdc >= 0.0 or state.ledger.spot_btc <= 0.0 or price <= 0.0:
+def _snapshot_debt_ratio(snapshot: AccountSnapshot, price: float) -> float | None:
+    if snapshot.borrowed_usdc <= 0.0 or snapshot.spot_btc <= 0.0 or price <= 0.0:
         return None
-    return (-state.ledger.usdc) / (state.ledger.spot_btc * price)
+    return snapshot.borrowed_usdc / (snapshot.spot_btc * price)
 
 
 def _local_ack(note: str, intent: OrderIntent | None = None) -> dict[str, Any]:
@@ -377,6 +345,58 @@ def _audit_changes_account(audits: list[dict[str, Any]]) -> bool:
     return any(row.get("method") in changing and row.get("response") for row in audits)
 
 
+def _positive_finite(value: Any) -> float | None:
+    parsed = _f(value, float("nan"))
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+
+
+def _weighted_fill_price(audits: list[dict[str, Any]], *, intent_leg: str) -> float | None:
+    """Aggregate partial fills using executedQty × avgPrice."""
+    total_qty = 0.0
+    total_notional = 0.0
+    for row in audits:
+        if row.get("intent") != intent_leg:
+            continue
+        response = row.get("response") or {}
+        qty = _positive_finite(response.get("executedQty"))
+        avg_price = _positive_finite(response.get("avgPrice"))
+        if response and (qty is None or avg_price is None):
+            return None
+        if qty is None:
+            continue
+        total_qty += qty
+        total_notional += qty * avg_price
+    if total_qty <= 0.0:
+        return None
+    return total_notional / total_qty
+
+
+def _confirmed_transition_price(
+    action: str,
+    audits: list[dict[str, Any]],
+    snapshot: AccountSnapshot,
+    *,
+    market_price: float,
+    production_lock: bool,
+) -> float:
+    if action == HEDGE:
+        fill_price = _positive_finite(snapshot.perp_short_entry)
+        source = "confirmed_short_entry"
+    elif action == UNHEDGE:
+        fill_price = _weighted_fill_price(audits, intent_leg="perp_short")
+        source = "close_short_avgPrice"
+    else:
+        raise ValueError(f"unsupported transition action:{action}")
+    if fill_price is not None:
+        return fill_price
+    if production_lock:
+        raise RuntimeError(f"missing_valid_transition_fill_price:{action}:{source}")
+    fallback = _positive_finite(market_price)
+    if fallback is None:
+        raise RuntimeError(f"missing_valid_transition_fill_price:{action}:market")
+    return fallback
+
+
 def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
                         params: StrategyParams, *, price: float = 0.0) -> list[dict[str, Any]]:
     """Execute one transition idempotently from live account truth.
@@ -406,6 +426,15 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
             0,
         )
         intents.insert(insert_at, OrderIntent("spot", "buy", 0.0, note="recover_live_free_usdc"))
+    if any(intent.leg == "perp_long" and intent.side == "buy" for intent in intents):
+        before = snap()
+        debt_ratio = _snapshot_debt_ratio(before, price)
+        max_debt_ratio = _f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60)
+        if debt_ratio is not None and debt_ratio > max_debt_ratio:
+            ack = _local_ack("debt_cap", OrderIntent("perp_long", "skip", note="debt_cap"))
+            ack["debt_ratio"] = debt_ratio
+            ack["max_debt_ratio"] = max_debt_ratio
+            return [ack]
     for intent in intents:
         if intent.side in ("skip", "filled"):
             out.append(_local_ack(intent.note or intent.side, intent))
@@ -437,6 +466,14 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
                 else:
                     note = "perp_short_already_open_or_dust"
             elif intent.leg == "perp_long" and intent.side == "buy":
+                debt_ratio = _snapshot_debt_ratio(s, price)
+                max_debt_ratio = _f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60)
+                if debt_ratio is not None and debt_ratio > max_debt_ratio:
+                    ack = _local_ack("debt_cap", OrderIntent("perp_long", "skip", note="debt_cap"))
+                    ack["debt_ratio"] = debt_ratio
+                    ack["max_debt_ratio"] = max_debt_ratio
+                    out.append(ack)
+                    break
                 target = s.spot_btc * params.long_overlay_mult
                 missing = max(0.0, target - s.perp_long_qty)
                 if _tradeable_btc(missing, cfg, price):
@@ -468,7 +505,6 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
                 out.append(_local_ack(note, intent))
                 break
             routes = route_intents((adjusted,), perp_symbol=perp_symbol, spot_symbol=spot_symbol)
-            _guard_routes(routes, cfg, live=True)
             if any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
                 client.update_leverage(perp_symbol, int(execution.get("leverage", 10)), True)
             rows = execute_routes(client, routes, dry_run=False)
@@ -527,9 +563,6 @@ def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool, price
         )
     )
     routes = _drop_dust_spot_buys(routes, cfg, price)
-    _guard_routes(routes, cfg, live=live)
-    if live and any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
-        client.update_leverage(execution.get("perp_symbol", "BTC"), int(execution.get("leverage", 10)), True)
     return execute_routes(client, routes, dry_run=not live)
 
 
@@ -563,7 +596,7 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
     strat = cfg.get("strategy", {}) or {}
     if _variant(cfg) != VARIANT_UNHEDGE_2X or not strat.get("naked_stop_intrabar", False):
         return []
-    intent = long_stop_intent(state.strategy, state.ledger, params)
+    intent = long_stop_intent(state.strategy, snapshot.perp_long_qty, params)
     existing = list(snapshot.long_stops)
     if intent is None:
         if live:
@@ -619,8 +652,8 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
 def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any,
                             params: StrategyParams, *, live: bool, price: float = 0.0,
                             account: Any | None = None) -> list[dict[str, Any]]:
-    execution = cfg.get("execution", {}) or {}
-    if _variant(cfg) != VARIANT_UNHEDGE_2X or not execution.get("reconcile_overlay", False):
+    risk = cfg.get("risk", {}) or {}
+    if _variant(cfg) != VARIANT_UNHEDGE_2X or not risk.get("reconcile_overlay", False):
         return []
     if state.strategy.state != NAKED_LONG or snapshot.perp_short_qty > 1e-8:
         return []
@@ -628,8 +661,8 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
     missing = desired - snapshot.perp_long_qty
     if desired <= 0.0 or missing <= max(1e-8, desired * 0.01):
         return []
-    max_debt_ratio = _f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60)
-    debt_ratio = _ledger_debt_ratio(state, price)
+    max_debt_ratio = _f(risk.get("max_debt_ratio"), 0.60)
+    debt_ratio = _snapshot_debt_ratio(snapshot, price)
     if debt_ratio is not None and debt_ratio > max_debt_ratio:
         ack = _local_ack("debt_cap", OrderIntent("perp_long", "skip", missing, note="debt_cap"))
         ack["dry_run"] = not live
@@ -638,12 +671,6 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
         return [ack]
     event = type("OverlayEvent", (), {"intents": (OrderIntent("perp_long", "buy", missing),)})()
     audit = _execute_event(event, cfg, client, live=live, price=price, account=account, params=params)
-    if live:
-        response = next((row.get("response") for row in audit if row.get("method") == "market_open"), {})
-        if response:
-            filled = _f(response.get("executedQty"), missing)
-            state.ledger.long_qty = snapshot.perp_long_qty + filled
-            state.ledger.long_entry = _f(response.get("avgPrice"), state.ledger.long_entry)
     return audit
 
 
@@ -662,7 +689,6 @@ def run_once(
     production_lock = bool(execution.get("production_lock", False))
     variant = _variant(cfg)
     params = _strategy_params(cfg)
-    fees = _fees(cfg)
     client, account, info = _build_runtime(cfg, client, account)
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if signal is None:
@@ -739,16 +765,9 @@ def run_once(
             f"latest_bar_ms={signals_to_process[-1].bar_open_ms}"
         )
         action_note = "gap_frozen"
-        _sync_quantities(state, snapshot)
-    elif live and production_lock:
-        _require_live_invariants(
-            state.strategy.state,
-            snapshot,
-            variant=variant,
-            context="pre_trade",
-        )
 
-    # B-split: a resting long stop fired intrabar; local ledger still has long, live account does not.
+    # B-split: the persisted reduce-only stop has a positive size, live LONG is
+    # zero, and the exchange confirms the stop reached a filled terminal state.
     stop_trigger = state.long_stop_trigger or (
         state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
         if state.strategy.naked_entry
@@ -760,55 +779,77 @@ def run_once(
         and (cfg.get("strategy", {}) or {}).get("naked_stop_intrabar", False)
         and split_fired(
             state.strategy,
-            state.ledger,
             snapshot.perp_long_qty,
-            has_anchor=bool(state.long_stop_oid),
+            long_stop_oid=state.long_stop_oid,
+            long_stop_qty=state.long_stop_qty,
             tol_btc=1e-8,
         )
     )
-    if is_split and not _long_stop_filled(state, snapshot, account):
-        is_split = False
-        if live:
-            audits.extend(_cancel_long_stops(snapshot, cfg, client, state, live=live))
-        state.long_stop_oid = None
-        state.long_stop_trigger = 0.0
-        state.long_stop_qty = 0.0
-        action_note = "manual_close_reconcile"
+    is_split = bool(is_split and _long_stop_filled(state, snapshot, account))
+
+    if not gap_frozen and live and production_lock and not is_split:
+        errors = _position_invariant_errors(state.strategy.state, snapshot, variant=variant)
+        repairable_long_gap = bool(
+            errors
+            and variant == VARIANT_UNHEDGE_2X
+            and state.strategy.state == NAKED_LONG
+            and (cfg.get("risk") or {}).get("reconcile_overlay", False)
+            and snapshot.perp_short_qty <= 1e-8
+            and all(error.startswith(("unhedge_naked_but_no_long", "long_not_equal_spot")) for error in errors)
+        )
+        if repairable_long_gap:
+            audits.extend(_maintain_naked_overlay(
+                state, snapshot, cfg, client, params,
+                live=True, price=signal.last_price, account=account,
+            ))
+            snapshot = confirmed_snapshot(NAKED_LONG, context="pre_trade_reconcile")
+            warnings = _monitor_warnings(state, snapshot, variant=variant)
+        else:
+            _require_live_invariants(
+                state.strategy.state,
+                snapshot,
+                variant=variant,
+                context="pre_trade",
+            )
 
     if gap_frozen:
         pass
     elif is_split:
-        next_state = replace(state, ledger=replace(state.ledger))
-        new_strategy, event = complete_split_hedge(
+        next_state = replace(state)
+        event = complete_split_hedge(
             next_state.strategy,
-            next_state.ledger,
-            trigger_px=state.long_stop_trigger or state.strategy.naked_entry * (1.0 - params.naked_stop_frac),
-            proxy_px=signal.last_price,
-            params=params,
-            fees=fees,
+            long_stop_qty=state.long_stop_qty,
+            spot_btc=snapshot.spot_btc,
+            trigger_px=stop_trigger,
         )
-        next_state.strategy = new_strategy
         next_state.last_bar_ms = signal.bar_open_ms
-        audits = _execute_event(event, cfg, client, live=live, price=signal.last_price,
-                                account=account, params=params)
+        audits.extend(_execute_event(event, cfg, client, live=live, price=signal.last_price,
+                                     account=account, params=params))
         action_note = event.reason
         if live:
             refreshed = (
-                confirmed_snapshot(new_strategy.state, context="post_split")
+                confirmed_snapshot(event.state_to, context="post_split")
                 if production_lock
                 else snapshot_now()
             )
-            _sync_quantities(next_state, refreshed)
             snapshot = refreshed
-            next_state.long_stop_oid = None
-            next_state.long_stop_trigger = 0.0
-            next_state.long_stop_qty = 0.0
-            next_state.last_price = signal.last_price
+        anchor = _confirmed_transition_price(
+            HEDGE,
+            audits,
+            snapshot,
+            market_price=signal.last_price,
+            production_lock=live and production_lock,
+        )
+        next_state.strategy = apply_fill(next_state.strategy, HEDGE, anchor)[0]
+        next_state.long_stop_oid = None
+        next_state.long_stop_trigger = 0.0
+        next_state.long_stop_qty = 0.0
+        next_state.last_price = signal.last_price
+        if live:
             next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             store.save(next_state)
-            state = next_state
+        state = next_state
     else:
-        _sync_quantities(state, snapshot)
         if signals_to_process:
             for idx, sig in enumerate(signals_to_process):
                 is_latest_signal = idx == len(signals_to_process) - 1
@@ -824,50 +865,47 @@ def run_once(
                     params=params,
                 )
                 if decision.action != HOLD:
-                    next_state = replace(state, strategy=strategy_for_decision, ledger=replace(state.ledger))
-                    new_strategy, event = execute_transition(
+                    next_state = replace(state, strategy=strategy_for_decision)
+                    event = execute_transition(
                         next_state.strategy,
-                        next_state.ledger,
                         decision,
-                        sig.last_price,
-                        params,
-                        fees,
                         variant=variant,
-                        max_debt_ratio=_f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60),
+                        spot_btc=snapshot.spot_btc,
+                        long_btc=snapshot.perp_long_qty,
+                        short_btc=snapshot.perp_short_qty,
                     )
-                    next_state.strategy = new_strategy
                     next_state.last_bar_ms = sig.bar_open_ms
-                    audits = _execute_event(event, cfg, client, live=live, price=sig.last_price,
-                                            account=account, params=params)
+                    audits.extend(_execute_event(event, cfg, client, live=live, price=sig.last_price,
+                                                 account=account, params=params))
                     action_note = f"{decision.action}:{decision.reason}"
                     if decision.action == HEDGE:
                         # Leaving NAKED_LONG: drop the orphaned resting long-stop trigger.
                         audits.extend(_cancel_long_stops(snapshot, cfg, client, next_state, live=live))
-                    if decision.action == UNHEDGE and live:
+                    if live:
                         refreshed = (
-                            confirmed_snapshot(new_strategy.state, context="post_transition")
+                            confirmed_snapshot(event.state_to, context="post_transition")
                             if production_lock
                             else snapshot_now()
                         )
-                        _sync_quantities(next_state, refreshed)
                         snapshot = refreshed
+                    anchor = _confirmed_transition_price(
+                        decision.action,
+                        audits,
+                        snapshot,
+                        market_price=sig.last_price,
+                        production_lock=live and production_lock,
+                    )
+                    next_state.strategy = apply_fill(next_state.strategy, decision.action, anchor)[0]
+                    if decision.action == UNHEDGE and live:
                         audits.extend(_maintain_long_stop(
-                            next_state, refreshed, cfg, client, params,
+                            next_state, snapshot, cfg, client, params,
                             live=live, price=sig.last_price, account=account,
                         ))
-                    elif live:
-                        refreshed = (
-                            confirmed_snapshot(new_strategy.state, context="post_transition")
-                            if production_lock
-                            else snapshot_now()
-                        )
-                        _sync_quantities(next_state, refreshed)
-                        snapshot = refreshed
+                    next_state.last_price = sig.last_price
                     if live:
-                        next_state.last_price = sig.last_price
                         next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                         store.save(next_state)
-                        state = next_state
+                    state = next_state
                     break
                 state.strategy = strategy_for_decision
                 state.last_bar_ms = sig.bar_open_ms
@@ -879,6 +917,12 @@ def run_once(
                     )
                     audits.extend(overlay_audit)
                     if live:
+                        if _audit_changes_account(overlay_audit):
+                            snapshot = (
+                                confirmed_snapshot(state.strategy.state, context="post_reconcile")
+                                if production_lock
+                                else snapshot_now()
+                            )
                         stop_audit = _maintain_long_stop(
                             state, snapshot, cfg, client, params,
                             live=live, price=sig.last_price, account=account,
@@ -888,11 +932,18 @@ def run_once(
                         state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
                         store.save(state)
         else:
-            audits.extend(_maintain_naked_overlay(
+            overlay_audit = _maintain_naked_overlay(
                 state, snapshot, cfg, client, params,
                 live=live, price=signal.last_price, account=account,
-            ))
+            )
+            audits.extend(overlay_audit)
             if live:
+                if _audit_changes_account(overlay_audit):
+                    snapshot = (
+                        confirmed_snapshot(state.strategy.state, context="post_reconcile")
+                        if production_lock
+                        else snapshot_now()
+                    )
                 audits.extend(_maintain_long_stop(
                     state, snapshot, cfg, client, params,
                     live=live, price=signal.last_price, account=account,
@@ -906,8 +957,6 @@ def run_once(
         if _audit_changes_account(audits):
             try:
                 snapshot = snapshot_now()
-                _sync_quantities(state, snapshot)
-                state_dirty = True
             except Exception as exc:  # noqa: BLE001 - post-trade telemetry must not block
                 warnings.append(f"post-trade snapshot refresh failed (ignored): {exc}")
         if state_dirty:

@@ -33,6 +33,10 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(execution, dict) or not isinstance(strategy, dict) or not isinstance(risk, dict):
         raise ValueError("execution and strategy must be mappings; risk must be a mapping when present")
 
+    for key in ("max_order_btc", "reconcile_overlay", "slip", "perp_fee", "spot_fee"):
+        if key in execution:
+            raise ValueError(f"execution.{key} 已废弃")
+
     target = str(execution.get("execution_target") or "")
     if target not in {"none", "report_only", "mainnet"}:
         raise ValueError(f"invalid execution.execution_target={target!r}")
@@ -43,16 +47,14 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("strategy.naked_stop_intrabar must be boolean")
     if variant == "base" and strategy.get("naked_stop_intrabar", False):
         raise ValueError("base requires strategy.naked_stop_intrabar=false")
-    if not isinstance(execution.get("reconcile_overlay", False), bool):
-        raise ValueError("execution.reconcile_overlay must be boolean")
+    if not isinstance(risk.get("reconcile_overlay", False), bool):
+        raise ValueError("risk.reconcile_overlay must be boolean")
 
     for key, default in (("tp_pct", 4.0), ("sl_pct", 3.0), ("naked_stop_pct", 5.0)):
         value = _number(strategy.get(key, default), f"strategy.{key}", low=0.0, high=100.0)
         if value <= 0:
             raise ValueError(f"strategy.{key} must be > 0")
     _number(strategy.get("long_overlay_mult", 1.0), "strategy.long_overlay_mult", low=0.0, high=10.0)
-    if "max_order_btc" in execution:
-        _number(execution.get("max_order_btc"), "execution.max_order_btc", low=0.00000001)
     if "leverage" in execution:
         _number(execution.get("leverage"), "execution.leverage", low=1.0, high=50.0)
     expected_account_mode = str(execution.get("expected_account_mode") or "unified")
@@ -129,14 +131,15 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("execution.production_lock must be boolean")
     if target == "mainnet" and execution.get("production_lock", False):
         locked = {
-            "strategy.variant": (variant, "base"),
+            "strategy.variant": (variant, "unhedge_2x"),
             "strategy.base": (str(strategy.get("base") or ""), "15m"),
             "strategy.ema_timeframe": (str(strategy.get("ema_timeframe") or ""), "1d"),
             "strategy.tp_pct": (float(strategy["tp_pct"]), 4.0),
             "strategy.sl_pct": (float(strategy["sl_pct"]), 3.0),
             "strategy.naked_stop_pct": (float(strategy["naked_stop_pct"]), 5.0),
-            "strategy.naked_stop_intrabar": (strategy.get("naked_stop_intrabar"), False),
-            "execution.reconcile_overlay": (execution.get("reconcile_overlay"), False),
+            "strategy.naked_stop_intrabar": (strategy.get("naked_stop_intrabar"), True),
+            "risk.reconcile_overlay": (risk.get("reconcile_overlay", False), False),
+            "strategy.overlay.enable": (overlay.get("enable", False), True),
             "strategy.overlay.symbol": (str(overlay.get("symbol") or "ETH"), "ETH"),
             "strategy.overlay.account_scope": (str(overlay.get("account_scope") or "main"), "main"),
             "strategy.overlay.margin_mode": (str(overlay.get("margin_mode") or "cross"), "cross"),

@@ -109,7 +109,7 @@ class HyperliquidHodlClient:
     """Signed HL execution client for the BTC-HODL mirror.
 
     Perp methods mirror the V-D neighbor bot. `spot_market_buy()` adds the
-    UBTC/USDC path needed by this strategy's BTC inventory ledger.
+    UBTC/USDC path needed by this strategy's live spot accumulation flow.
     """
 
     def __init__(

@@ -9,7 +9,7 @@ import bot.split_watcher as split_watcher
 from bot.split_watcher import watch_split_once
 from bot.state_store import StateStore
 from exchange.hl_account import AccountSnapshot
-from tests.test_state_engine import FakeAccount, FakeClient, _config
+from tests.test_state_engine import FakeAccount, FakeClient, MutableAccount, MutableClient, _config
 
 
 def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: float = 100.0,
@@ -21,8 +21,6 @@ def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: 
             {
                 "strategy": {"state": "NAKED_LONG", "naked_entry": naked_entry,
                              "hedge_entry": 0.0, "hedge_low": 0.0},
-                "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": long_qty,
-                           "long_entry": naked_entry, "short_qty": 0.0, "short_entry": 0.0},
                 "last_bar_ms": 1000,
                 "long_stop_oid": long_stop_oid,
                 "long_stop_trigger": long_stop_trigger,
@@ -133,11 +131,11 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
     _seed_naked_state(cfg, long_stop_trigger=95.0)
     config = _runtime(cfg)
     store = StateStore(tmp_path / "state.json")
-    client = FakeClient()
-    account = FakeAccount(
+    account = MutableAccount(
         AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0),
         order_status={"status": "filled"},
     )
+    client = MutableClient(account, open_prices=[94.5])
 
     res = watch_split_once(config, client, account, object(), store,
                            live=True, now_ms=2000, signal=_signal(95.0))

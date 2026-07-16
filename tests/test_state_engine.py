@@ -20,8 +20,6 @@ def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: 
             {
                 "strategy": {"state": "NAKED_LONG", "naked_entry": naked_entry,
                              "hedge_entry": 0.0, "hedge_low": 0.0},
-                "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
-                           "long_entry": naked_entry, "short_qty": 0.0, "short_entry": 0.0},
                 "last_bar_ms": 1000,
                 "long_stop_oid": 999,
                 "long_stop_trigger": long_stop_trigger,
@@ -44,8 +42,6 @@ execution:
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
   state_path: "{state_path}"
-  max_order_btc: 2.0
-  reconcile_overlay: true
   leverage: 10
 strategy:
   variant: unhedge_2x
@@ -58,6 +54,7 @@ strategy:
   long_overlay_mult: 1.0
   naked_stop_intrabar: true
 risk:
+  reconcile_overlay: true
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
 hyperliquid:
@@ -142,22 +139,55 @@ class MutableAccount(FakeAccount):
 
 
 class MutableClient(FakeClient):
-    def __init__(self, account: MutableAccount, *, fill_fractions: list[float] | None = None) -> None:
+    def __init__(
+        self,
+        account: MutableAccount,
+        *,
+        fill_fractions: list[float] | None = None,
+        open_prices: list[float | None] | None = None,
+        close_fill_fractions: list[float] | None = None,
+        close_prices: list[float | None] | None = None,
+    ) -> None:
         super().__init__()
         self.account = account
         self.fill_fractions = list(fill_fractions or [1.0])
+        self.open_prices = list(open_prices or [100.0])
+        self.close_fill_fractions = list(close_fill_fractions or [1.0])
+        self.close_prices = list(close_prices or [100.0])
 
     def market_open(self, **kwargs):
         requested = float(kwargs["sz"])
         fraction = self.fill_fractions.pop(0) if self.fill_fractions else 1.0
         filled = requested * fraction
+        price = self.open_prices.pop(0) if self.open_prices else 100.0
         snap = self.account.snap
         if kwargs["is_buy"]:
-            self.account.snap = replace(snap, perp_long_qty=snap.perp_long_qty + filled, perp_long_entry=100.0)
+            old_qty = snap.perp_long_qty
+            entry = 0.0 if price is None else (
+                (old_qty * snap.perp_long_entry + filled * price) / (old_qty + filled)
+            )
+            self.account.snap = replace(snap, perp_long_qty=old_qty + filled, perp_long_entry=entry)
         else:
-            self.account.snap = replace(snap, perp_short_qty=snap.perp_short_qty + filled, perp_short_entry=100.0)
+            old_qty = snap.perp_short_qty
+            entry = 0.0 if price is None else (
+                (old_qty * snap.perp_short_entry + filled * price) / (old_qty + filled)
+            )
+            self.account.snap = replace(snap, perp_short_qty=old_qty + filled, perp_short_entry=entry)
         self.calls.append(("market_open", kwargs))
-        return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": "100"}
+        return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": price}
+
+    def market_close(self, **kwargs):
+        requested = float(kwargs["sz"])
+        fraction = self.close_fill_fractions.pop(0) if self.close_fill_fractions else 1.0
+        filled = requested * fraction
+        price = self.close_prices.pop(0) if self.close_prices else 100.0
+        snap = self.account.snap
+        if snap.perp_long_qty > 0.0:
+            self.account.snap = replace(snap, perp_long_qty=max(0.0, snap.perp_long_qty - filled), perp_long_entry=0.0)
+        else:
+            self.account.snap = replace(snap, perp_short_qty=max(0.0, snap.perp_short_qty - filled), perp_short_entry=0.0)
+        self.calls.append(("market_close", kwargs))
+        return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": price}
 
 
 def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
@@ -171,18 +201,26 @@ def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
     return cfg
 
 
-def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0,
-              max_order_btc: float = 3.0) -> dict:
+def _production_config(tmp_path: Path) -> Path:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    text = cfg.read_text(encoding="utf-8")
+    text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
+    text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
+    text = text.replace("  naked_stop_intrabar: true", "  naked_stop_intrabar: true\n  overlay:\n    enable: true")
+    cfg.write_text(text, encoding="utf-8")
+    return cfg
+
+
+def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0) -> dict:
     return {
         "execution": {
             "spot_symbol": "UBTC/USDC",
             "perp_symbol": "BTC",
-            "max_order_btc": max_order_btc,
             "leverage": 10,
-            "reconcile_overlay": True,
         },
         "strategy": {"variant": "unhedge_2x"},
         "risk": {
+            "reconcile_overlay": True,
             "usdc_reserve_ratio": reserve_ratio,
             "min_notional_usd": min_notional,
         },
@@ -216,6 +254,7 @@ def test_live_unhedge_spot_buy_reserves_usdc_and_opens_long() -> None:
         equity_usd=120.0 - expected_buy * price,
     )
     account = SequenceAccount([
+        AccountSnapshot(spot_btc=1.0, perp_short_qty=1.0),
         AccountSnapshot(spot_btc=1.0, perp_short_qty=1.0),
         buy_snap,
         after_buy,
@@ -444,10 +483,8 @@ def test_run_once_live_warns_when_usdc_reserve_ratio_too_low(tmp_path) -> None:
     assert "usdc_reserve_ratio_too_low_for_perp_margin:0.05" in out
 
 
-def test_run_once_live_guards_large_order(tmp_path) -> None:
+def test_run_once_live_allows_spot_driven_order_above_old_point_zero_one_cap(tmp_path) -> None:
     cfg = _config(tmp_path, execution_target="mainnet")
-    text = cfg.read_text(encoding="utf-8").replace("max_order_btc: 2.0", "max_order_btc: 0.5")
-    cfg.write_text(text, encoding="utf-8")
     client = FakeClient()
     account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=100.0))
     signal = MarketSignal(
@@ -459,12 +496,8 @@ def test_run_once_live_guards_large_order(tmp_path) -> None:
         last_price=99.0,
     )
 
-    try:
-        run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
-    except RuntimeError as exc:
-        assert "exceeds max_order_btc" in str(exc)
-    else:
-        raise AssertionError("expected max_order_btc guard")
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+    assert any(name == "market_open" and kwargs.get("sz") == 1.0 for name, kwargs in client.calls)
 
 
 def test_run_once_live_cancels_orphan_long_stop_on_cross_dn_hedge(tmp_path) -> None:
@@ -539,8 +572,6 @@ def test_live_unhedge_retry_skips_already_closed_short_and_opens_long(tmp_path) 
     state_path.write_text(
         json.dumps({
             "strategy": {"state": "HEDGED", "naked_entry": 0.0, "hedge_entry": 100.0, "hedge_low": 90.0},
-            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 0.0, "long_entry": 0.0,
-                       "short_qty": 1.0, "short_entry": 100.0},
             "last_bar_ms": 1000,
         }),
         encoding="utf-8",
@@ -565,8 +596,6 @@ def test_run_once_live_remembers_bot_spot_order_and_excludes_cashflow(tmp_path) 
     state_path.write_text(
         json.dumps({
             "strategy": {"state": "HEDGED", "naked_entry": 0.0, "hedge_entry": 100.0, "hedge_low": 90.0},
-            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 0.0, "long_entry": 0.0,
-                       "short_qty": 1.0, "short_entry": 100.0},
             "last_bar_ms": 1000,
         }),
         encoding="utf-8",
@@ -620,8 +649,6 @@ def test_run_once_freezes_missed_cross_bar(monkeypatch, tmp_path) -> None:
         json.dumps({
             "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
                          "hedge_entry": 0.0, "hedge_low": 0.0},
-            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
-                       "long_entry": 100.0, "short_qty": 0.0, "short_entry": 0.0},
             "last_bar_ms": 1000,
         }),
         encoding="utf-8",
@@ -656,8 +683,6 @@ def test_live_gap_freezes_overlay_without_renewing_success_heartbeat(monkeypatch
         json.dumps({
             "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
                          "hedge_entry": 0.0, "hedge_low": 0.0},
-            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
-                       "long_entry": 100.0, "short_qty": 0.0, "short_entry": 0.0},
             "last_bar_ms": 1000,
         }),
         encoding="utf-8",
@@ -724,9 +749,12 @@ def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None
 def test_maintain_naked_overlay_respects_debt_cap() -> None:
     state = se.BotState.fresh()
     state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
-    state.ledger.spot_btc = 1.0
-    state.ledger.usdc = -70.0  # 70% debt at price=100, above the default 60% cap.
-    snapshot = AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0)
+    snapshot = AccountSnapshot(
+        spot_btc=1.0,
+        perp_long_qty=0.0,
+        perp_short_qty=0.0,
+        borrowed_usdc=70.0,
+    )
     client = FakeClient()
 
     audit = se._maintain_naked_overlay(
@@ -772,8 +800,8 @@ def test_base_report_only_hedge_opens_short_without_perp_long_or_spot_buy(tmp_pa
     assert "永续多" not in out
 
 
-def test_production_base_fails_closed_on_unexpected_live_long(tmp_path) -> None:
-    cfg = _base_config(tmp_path, production=True)
+def test_production_unhedge_fails_closed_on_missing_live_long(tmp_path) -> None:
+    cfg = _production_config(tmp_path)
     client = FakeClient()
     signal = MarketSignal(1000, 101.0, 101.0, 100.0, 100.0, 101.0)
 
@@ -782,12 +810,12 @@ def test_production_base_fails_closed_on_unexpected_live_long(tmp_path) -> None:
             str(cfg),
             execute=True,
             client=client,
-            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0)),
+            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0)),
             signal=signal,
             now_ms=2000,
         )
     except RuntimeError as exc:
-        assert "base_naked_but_live_long" in str(exc)
+        assert "unhedge_naked_but_no_long" in str(exc)
     else:
         raise AssertionError("expected production invariant failure")
 
@@ -795,10 +823,10 @@ def test_production_base_fails_closed_on_unexpected_live_long(tmp_path) -> None:
     assert not (tmp_path / "state.json").exists()
 
 
-def test_production_base_retries_partial_short_and_commits_only_after_truth_matches(monkeypatch, tmp_path) -> None:
-    cfg = _base_config(tmp_path, production=True)
+def test_production_unhedge_retries_partial_short_and_commits_only_after_truth_matches(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
     monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
-    account = MutableAccount(AccountSnapshot(spot_btc=1.0))
+    account = MutableAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=95.0))
     client = MutableClient(account, fill_fractions=[0.5, 1.0])
     signal = MarketSignal(1000, 101.0, 99.0, 100.0, 100.0, 99.0)
 
@@ -808,12 +836,13 @@ def test_production_base_retries_partial_short_and_commits_only_after_truth_matc
     assert [kwargs["sz"] for kwargs in opens] == [1.0, 0.5]
     saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
     assert saved["strategy"]["state"] == "HEDGED"
-    assert saved["ledger"]["short_qty"] == 1.0
-    assert saved["ledger"]["long_qty"] == 0.0
+    assert saved["strategy"]["hedge_entry"] == 100.0
+    assert saved["schema_version"] == 2
+    assert "ledger" not in saved
 
 
-def test_production_base_does_not_commit_when_exchange_truth_never_reaches_target(monkeypatch, tmp_path) -> None:
-    cfg = _base_config(tmp_path, production=True)
+def test_production_unhedge_does_not_commit_when_exchange_truth_never_reaches_target(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
     monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
     client = FakeClient()  # response says filled, but account truth never changes.
     signal = MarketSignal(1000, 101.0, 99.0, 100.0, 100.0, 99.0)
@@ -823,7 +852,7 @@ def test_production_base_does_not_commit_when_exchange_truth_never_reaches_targe
             str(cfg),
             execute=True,
             client=client,
-            account=FakeAccount(AccountSnapshot(spot_btc=1.0)),
+            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=95.0)),
             signal=signal,
             now_ms=2000,
         )
@@ -835,3 +864,140 @@ def test_production_base_does_not_commit_when_exchange_truth_never_reaches_targe
 
     assert len([1 for name, _ in client.calls if name == "market_open"]) == 1
     assert not (tmp_path / "state.json").exists()
+
+
+def test_production_unhedge_saves_weighted_close_short_fill_as_naked_entry(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({
+        "strategy": {"state": "HEDGED", "naked_entry": 110.0, "hedge_entry": 100.0, "hedge_low": 90.0},
+        "last_bar_ms": 0,
+    }), encoding="utf-8")
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(AccountSnapshot(
+        spot_btc=1.0,
+        perp_short_qty=1.0,
+        perp_short_entry=100.0,
+    ))
+    client = MutableClient(
+        account,
+        open_prices=[93.0],
+        close_fill_fractions=[0.4, 1.0],
+        close_prices=[90.0, 92.0],
+    )
+    signal = MarketSignal(1000, 97.0, 95.0, 100.0, 100.0, 91.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["strategy"]["state"] == "NAKED_LONG"
+    assert abs(saved["strategy"]["naked_entry"] - 91.2) < 1e-12
+    closes = [kwargs["sz"] for name, kwargs in client.calls if name == "market_close"]
+    assert closes == [1.0, 0.6]
+
+
+def test_production_unhedge_missing_avg_price_keeps_old_fsm(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({
+        "strategy": {"state": "HEDGED", "naked_entry": 110.0, "hedge_entry": 100.0, "hedge_low": 90.0},
+        "last_bar_ms": 0,
+    }), encoding="utf-8")
+    before = state_path.read_text(encoding="utf-8")
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(AccountSnapshot(
+        spot_btc=1.0,
+        perp_short_qty=1.0,
+        perp_short_entry=100.0,
+    ))
+    client = MutableClient(account, open_prices=[93.0], close_prices=[None])
+    signal = MarketSignal(1000, 97.0, 95.0, 100.0, 100.0, 91.0)
+
+    try:
+        run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+    except RuntimeError as exc:
+        assert "missing_valid_transition_fill_price:UNHEDGE" in str(exc)
+    else:
+        raise AssertionError("expected missing avgPrice failure")
+
+    assert state_path.read_text(encoding="utf-8") == before
+
+
+def test_production_hedge_missing_confirmed_short_entry_does_not_create_fsm(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=95.0))
+    client = MutableClient(account, open_prices=[None])
+    signal = MarketSignal(1000, 101.0, 99.0, 100.0, 100.0, 99.0)
+
+    try:
+        run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+    except RuntimeError as exc:
+        assert "missing_valid_transition_fill_price:HEDGE" in str(exc)
+    else:
+        raise AssertionError("expected missing confirmed short entry failure")
+
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_production_split_saves_confirmed_short_entry(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    _seed_naked_state(cfg, long_stop_trigger=95.0)
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(
+        AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0),
+        order_status={"status": "filled"},
+    )
+    client = MutableClient(account, open_prices=[94.25])
+    signal = MarketSignal(1000, 100.0, 99.0, 100.0, 100.0, 94.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+
+    saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert saved["strategy"]["state"] == "HEDGED"
+    assert saved["strategy"]["hedge_entry"] == 94.25
+    assert saved["strategy"]["hedge_low"] == 94.25
+
+
+def test_live_reconcile_opens_missing_long_above_old_point_zero_one_cap() -> None:
+    state = se.BotState.fresh()
+    state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
+    account = MutableAccount(AccountSnapshot(spot_btc=1.5))
+    client = MutableClient(account, open_prices=[101.0])
+
+    audit = se._maintain_naked_overlay(
+        state,
+        account.snap,
+        _live_cfg(),
+        client,
+        StrategyParams(),
+        live=True,
+        price=100.0,
+        account=account,
+    )
+
+    assert any(row.get("intent") == "perp_long" for row in audit)
+    assert ("market_open", {"symbol": "BTC", "is_buy": True, "sz": 1.5}) in client.calls
+
+
+def test_reconcile_requires_enabled_risk_gate_naked_state_and_no_short() -> None:
+    state = se.BotState.fresh()
+    state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
+    snapshot = AccountSnapshot(spot_btc=1.0)
+    cfg = _live_cfg()
+    cfg["risk"]["reconcile_overlay"] = False
+    assert se._maintain_naked_overlay(
+        state, snapshot, cfg, FakeClient(), StrategyParams(), live=False, price=100.0
+    ) == []
+
+    cfg["risk"]["reconcile_overlay"] = True
+    state.strategy = StrategyState(state="HEDGED", hedge_entry=100.0, hedge_low=100.0)
+    assert se._maintain_naked_overlay(
+        state, snapshot, cfg, FakeClient(), StrategyParams(), live=False, price=100.0
+    ) == []
+
+    state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
+    with_short = replace(snapshot, perp_short_qty=1.0, perp_short_entry=100.0)
+    assert se._maintain_naked_overlay(
+        state, with_short, cfg, FakeClient(), StrategyParams(), live=False, price=100.0
+    ) == []

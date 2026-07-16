@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from bot.config import load_config
-from bot.execution_plan import VARIANT_BASE
 from bot.market_data import load_market_signals
 from bot.state_engine import (
     ROOT,
@@ -25,7 +24,6 @@ from bot.state_engine import (
     _position_invariant_errors,
     _retry_call,
     _strategy_params,
-    _sync_quantities,
     _variant,
 )
 from bot.state_store import StateStore
@@ -39,14 +37,13 @@ def _json_default(value: Any) -> str:
 
 def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     config = load_config(config_path)
-    if _variant(config) != VARIANT_BASE:
-        raise RuntimeError("resync_after_pause only supports strategy.variant=base")
+    variant = _variant(config)
     if apply and not confirmed:
         raise RuntimeError("--apply requires --confirm-skip-history")
 
     execution = config.get("execution", {}) or {}
     strategy_cfg = config.get("strategy", {}) or {}
-    client, account, info = _build_runtime(config, None, None)
+    _client, account, info = _build_runtime(config, None, None)
     symbol = execution.get("perp_symbol", strategy_cfg.get("symbol", "BTC"))
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     signals = _retry_call(
@@ -75,10 +72,10 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     invariant_errors = _position_invariant_errors(
         state.strategy.state,
         snapshot,
-        variant=VARIANT_BASE,
+        variant=variant,
     )
     if invariant_errors:
-        raise RuntimeError("exchange truth is not canonical base:" + ",".join(invariant_errors))
+        raise RuntimeError(f"exchange truth is not canonical {variant}:" + ",".join(invariant_errors))
 
     skipped = [signal for signal in signals if signal.bar_open_ms > state.last_bar_ms]
     probe_strategy = replace(state.strategy)
@@ -126,18 +123,7 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     backup = state_path.with_name(f"{state_path.name}.pre_resync_{stamp}.bak")
     shutil.copy2(state_path, backup)
-    for stop in snapshot.long_stops:
-        oid = stop.get("oid")
-        if oid is not None:
-            client.cancel(symbol, int(oid))
-
     state.strategy = probe_strategy
-    _sync_quantities(state, snapshot)
-    state.ledger.long_qty = 0.0
-    state.ledger.long_entry = 0.0
-    state.long_stop_oid = None
-    state.long_stop_trigger = 0.0
-    state.long_stop_qty = 0.0
     state.last_bar_ms = latest.bar_open_ms
     state.ema_i = latest.ema
     state.c_i = latest.close

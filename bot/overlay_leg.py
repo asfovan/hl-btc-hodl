@@ -436,7 +436,18 @@ def _entry_risk_gate(
     btc_inventory_usd = spot_btc * max(0.0, btc_price)
     btc_leverage = max(1.0, _f(execution.get("leverage"), 10.0))
     eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
-    btc_short_reserve = btc_inventory_usd / btc_leverage
+    live_btc_long = max(0.0, float(getattr(btc_snapshot, "perp_long_qty", 0.0) or 0.0))
+    long_tol = max(1e-5, spot_btc * 0.002)
+    canonical_unhedge_long = bool(
+        str((config.get("strategy") or {}).get("variant") or "base") == "unhedge_2x"
+        and spot_btc > 0.0
+        and abs(live_btc_long - spot_btc) <= long_tol
+    )
+    # In canonical unhedge_2x NAKED_LONG, closing the current BTC LONG releases
+    # the margin needed by the next BTC SHORT. available-after-maintenance already
+    # excludes that current LONG margin, so reserving a second full BTC leg here
+    # would double-count and permanently disable the approved ETH overlay.
+    btc_short_reserve = 0.0 if canonical_unhedge_long else btc_inventory_usd / btc_leverage
     operational_buffer = max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
     eth_initial_margin = max(0.0, order_notional) / eth_leverage
     # available-after-maintenance already reflects current account usage. Reserve

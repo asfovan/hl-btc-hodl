@@ -70,13 +70,13 @@ def test_not_ready_holds() -> None:
 
 
 def test_apply_fill_hedge_and_unhedge_prices() -> None:
-    hedged, hedge_px = apply_fill(StrategyState(state=NAKED_LONG, naked_entry=100.0), HEDGE, 100.0, 0.0005)
-    assert hedge_px == 99.95
+    hedged, hedge_px = apply_fill(StrategyState(state=NAKED_LONG, naked_entry=100.0), HEDGE, 99.5)
+    assert hedge_px == 99.5
     assert hedged.state == HEDGED
-    assert hedged.hedge_entry == 99.95
-    assert hedged.hedge_low == 99.95
+    assert hedged.hedge_entry == 99.5
+    assert hedged.hedge_low == 99.5
 
-    naked, unhedge_px = apply_fill(hedged, UNHEDGE, 90.0, 0.0005)
-    assert unhedge_px == 90.045
+    naked, unhedge_px = apply_fill(hedged, UNHEDGE, 90.5)
+    assert unhedge_px == 90.5
     assert naked.state == NAKED_LONG
-    assert naked.naked_entry == 90.045
+    assert naked.naked_entry == 90.5

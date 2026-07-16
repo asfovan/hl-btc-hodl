@@ -1,8 +1,8 @@
 """Read-only daily reconcile + coin-denominated status report (HL HODL idiom).
 
 Mirrors the sibling btc-hodl `bot/reconcile.py` push pattern: a standalone,
-READ-ONLY reconciler that aligns the local FSM ledger (data/fsm_state.json) with
-Hyperliquid account truth (spot UBTC / optional historical perp overlay / uPnL / equity /
+READ-ONLY reconciler that aligns the local FSM anchors (data/fsm_state.json) with
+Hyperliquid account truth (spot UBTC / perp positions / uPnL / equity /
 liquidation price), folds in the NAV time-series tail, and renders a compact
 plain-text card to stdout. The songshu no_agent cron forwards stdout verbatim to
 Telegram once a day. **It never places orders and never mutates state** — it only
@@ -10,7 +10,6 @@ reads, exactly like the trading engine's report-only path.
 
 Drift triage (the HL HODL analogue of btc-hodl's reconcile flags):
   - state desync : local FSM state vs the state implied by real positions.
-  - spot drift   : ledger spot UBTC vs real spot UBTC balance.
   - perp drift   : base NAKED_LONG must have no perp; HEDGED must short spot 1:1.
   - unexpected short: a NAKED_LONG book that somehow holds a live perp short.
   - liq buffer   : current price distance to the perp liquidation price.
@@ -86,9 +85,7 @@ class DailyReport:
     apparent_state: str = ""
     state_match: bool = True
     # Coin-denominated reconcile (UBTC is the accumulation axis).
-    ledger_spot_btc: float = 0.0
     real_spot_btc: float = 0.0
-    spot_diff: float = 0.0
     # Historical unhedge_2x expectation; production base keeps this at zero.
     expected_long_btc: float = 0.0
     real_long_btc: float = 0.0
@@ -235,8 +232,16 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         out.capped_notional_usd = min([out.target_notional_usd, *caps])
         btc_leverage = max(1.0, _f((config.get("execution") or {}).get("leverage"), 10.0))
         eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
+        live_btc_long = max(0.0, float(getattr(btc_snapshot, "perp_long_qty", 0.0) or 0.0))
+        long_tol = max(1e-5, spot_btc * 0.002)
+        canonical_unhedge_long = bool(
+            _variant(config) == VARIANT_UNHEDGE_2X
+            and spot_btc > 0.0
+            and abs(live_btc_long - spot_btc) <= long_tol
+        )
+        btc_short_reserve = 0.0 if canonical_unhedge_long else btc_inventory / btc_leverage
         out.reserve_required_usd = (
-            btc_inventory / btc_leverage
+            btc_short_reserve
             + max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
             + out.capped_notional_usd / eth_leverage
         )
@@ -350,9 +355,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
         state=st,
         apparent_state=apparent,
         state_match=(apparent == st if not is_naked else apparent == NAKED_LONG),
-        ledger_spot_btc=state.ledger.spot_btc,
         real_spot_btc=snapshot.spot_btc,
-        spot_diff=snapshot.spot_btc - state.ledger.spot_btc,
         expected_long_btc=expected_long,
         real_long_btc=snapshot.perp_long_qty,
         long_diff=expected_long - snapshot.perp_long_qty,
@@ -384,9 +387,6 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     if not r.state_match:
         r.flags.append(f"🚨 state desync: local FSM={st} but real positions imply {apparent} "
                        "(missed fill / missed tick / manual intervention?)")
-    if abs(r.spot_diff) > _TOL_BTC:
-        r.flags.append(f"⚠️ spot drift: ledger {r.ledger_spot_btc:.6f} vs real {r.real_spot_btc:.6f} UBTC "
-                       f"(diff {r.spot_diff:+.6f})")
     if is_naked and variant == VARIANT_UNHEDGE_2X and abs(r.long_diff) > _TOL_BTC:
         r.flags.append(f"⚠️ perp long drift: expected 1x long {r.expected_long_btc:.6f} vs real "
                        f"{r.real_long_btc:.6f} BTC (diff {r.long_diff:+.6f})")
@@ -406,7 +406,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
             and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor):
         r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
     if not r.flags:
-        r.flags.append("✅ reconciled (state / spot / perp / liq buffer all consistent)")
+        r.flags.append("✅ reconciled (state / real spot / perp / liq buffer all consistent)")
     return r
 
 
@@ -459,8 +459,7 @@ def render_daily(r: DailyReport) -> str:
 
     L.append(f"FSM: {r.state}  | implied: {r.apparent_state}  "
              f"{'✅ match' if r.state_match else '🚨 mismatch'}  ({_hkt(r.updated_at)})")
-    L.append(f"spot UBTC: ledger {r.ledger_spot_btc:.8f} / real {r.real_spot_btc:.8f}  "
-             f"(diff {r.spot_diff:+.8f})")
+    L.append(f"spot UBTC (exchange): {r.real_spot_btc:.8f}")
     if r.expected_long_btc > 0 or r.real_long_btc > 0:
         L.append(f"1x perp long: expected {r.expected_long_btc:.6f} / real {r.real_long_btc:.6f} BTC  "
                  f"(diff {r.long_diff:+.6f})")

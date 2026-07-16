@@ -16,18 +16,11 @@ execution:
   cashflow_store: data/cashflows.jsonl
   cashflow_lookback_days: 3
   main_heartbeat_path: data/main_engine_heartbeat.json
-  # Per-route live hard guard; current UBTC stack is below 0.01 BTC.
-  max_order_btc: 0.01
-  # base 生产态禁止自动补 1x 永续多腿；该开关只供历史 unhedge_2x 代码路径。
-  reconcile_overlay: false
   leverage: 10
-  slip: 0.0005
-  perp_fee: 0.0005
-  spot_fee: 0.0010
 
 strategy:
-  # 生产定档 = btc-hodl base：NAKED_LONG 仅持 UBTC 现货，HEDGED 才开等额永续空。
-  variant: base
+  # 生产定档 = unhedge_2x split：NAKED_LONG 持 UBTC + 等额 BTC LONG，HEDGED 持 UBTC + 等额 BTC SHORT。
+  variant: unhedge_2x
   symbol: BTC
   base: 15m
   ema_timeframe: 1d
@@ -35,8 +28,8 @@ strategy:
   sl_pct: 3.0
   naked_stop_pct: 5.0
   long_overlay_mult: 1.0
-  # base 无额外永续多腿；盘中 split 条件单链路必须关闭。
-  naked_stop_intrabar: false
+  # 盘中 stop 先 reduce-only 平 LONG，split watcher 确认 filled 后补齐 SHORT。
+  naked_stop_intrabar: true
   # This repo intentionally does not run constant-leverage rebalance.
   rebalance_enabled: false
   overlay:
@@ -68,6 +61,8 @@ strategy:
     nav_store: data/eth_overlay_nav.jsonl
 
 risk:
+  # 仅供显式修复缺失 LONG；常态生产关闭，状态切换本身会建仓。
+  reconcile_overlay: false
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
   # live 买 BTC 前预留占 NAV 的此比例 USDC,作下一次 short hedge 保证金垫。

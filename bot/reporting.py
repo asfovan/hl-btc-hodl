@@ -5,7 +5,7 @@ Telegram; this repo holds no Telegram code). Layout mirrors the sister repo
 `btc-hodl` `bot/reporting.py`: compact card, box-drawing separator, emoji info
 blocks, `·`-packed multi-field lines, HKT (UTC+8) timestamp. hl-btc additions vs
 btc-hodl: a 💰 NAV line (full USD account NAV + USDC share), since this bot runs on
-a USDC/HL unified account. No USDT-debt line — that ledger is backtest-only here.
+a USDC/HL unified account. Positions and balances come only from exchange truth.
 """
 
 from __future__ import annotations
