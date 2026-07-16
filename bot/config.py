@@ -100,9 +100,9 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         high=86400.0,
     )
     drop = _number(overlay.get("drop_trigger", 0.10), "strategy.overlay.drop_trigger", low=0.000001, high=0.999999)
-    mult = _number(overlay.get("mult", 0.10), "strategy.overlay.mult", low=0.000001, high=10.0)
+    mult = _number(overlay.get("mult", 1.0), "strategy.overlay.mult", low=0.000001, high=10.0)
     sl = _number(overlay.get("sl", 0.05), "strategy.overlay.sl", low=0.0, high=0.999999)
-    _number(overlay.get("leverage", 5), "strategy.overlay.leverage", low=1.0, high=50.0)
+    _number(overlay.get("leverage", 10), "strategy.overlay.leverage", low=1.0, high=50.0)
     _number(overlay.get("min_operational_buffer_usd", 10.0), "strategy.overlay.min_operational_buffer_usd", low=0.0)
     if str(overlay.get("symbol") or "ETH") != "ETH":
         raise ValueError("strategy.overlay.symbol must be ETH")
@@ -138,11 +138,11 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
             "strategy.overlay.symbol": (str(overlay.get("symbol") or "ETH"), "ETH"),
             "strategy.overlay.account_scope": (str(overlay.get("account_scope") or "main"), "main"),
             "strategy.overlay.drop_trigger": (drop, 0.10),
-            "strategy.overlay.mult": (mult, 0.10),
+            "strategy.overlay.mult": (mult, 1.0),
             "strategy.overlay.sl": (sl, 0.05),
             "strategy.overlay.allow_entry_when_hedged": (overlay.get("allow_entry_when_hedged", False), False),
             "strategy.overlay.require_main_engine": (overlay.get("require_main_engine", True), True),
-            "strategy.overlay.leverage": (float(overlay.get("leverage", 5)), 5.0),
+            "strategy.overlay.leverage": (float(overlay.get("leverage", 10)), 10.0),
         }
         for name, (actual, expected) in locked.items():
             if actual != expected:

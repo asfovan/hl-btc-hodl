@@ -265,7 +265,7 @@ def test_overlay_daily_section_reports_invariants(tmp_path) -> None:
     assert "overlay(on): LONG" in out
     assert "✅ overlay invariants ok" in out
     assert r.overlay is not None
-    assert r.overlay.reserve_required_usd == 12.0
+    assert r.overlay.reserve_required_usd == 20.0
 
 
 def test_overlay_daily_section_flags_flat_with_orders(tmp_path) -> None:

@@ -145,11 +145,11 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
                 "main_engine_max_age_seconds": 1200,
                 "allow_entry_when_hedged": False,
                 "drop_trigger": 0.10,
-                "mult": 0.10,
+                "mult": 1.0,
                 "sl": 0.05,
                 "tp_ladder": [1.0, 1.5, 2.0],
                 "tp_splits": [0.5, 0.25, 0.25],
-                "leverage": 5,
+                "leverage": 10,
                 "sizing_basis": "btc_spot_market_value",
                 "min_operational_buffer_usd": 10.0,
                 "state_path": str(tmp_path / "eth_overlay_state.json"),
@@ -275,8 +275,8 @@ def test_dry_run_uses_btc_inventory_usd_and_never_writes_state(tmp_path) -> None
     )
     assert res.status == "dry_run"
     assert res.intent and res.intent["entry"]["px"] == 1800.0
-    assert round(res.intent["entry"]["target_notional_usd"], 8) == 600.0
-    assert round(res.intent["entry"]["sz"], 5) == 0.33333
+    assert round(res.intent["entry"]["target_notional_usd"], 8) == 6000.0
+    assert round(res.intent["entry"]["sz"], 5) == 3.33333
     assert res.intent["entry_allowed"] is True
     assert account.snapshot_many_calls == 1
     assert store.load() is None
@@ -319,10 +319,10 @@ def test_healthy_flat_places_spot_sized_eth_cross_entry(tmp_path) -> None:
         eth_price=2000.0, btc_price=60_000.0, now_ms=1000, live=True,
     )
     assert res.status == "ok"
-    assert client.calls[0] == ("update_leverage", ("ETH", 5, True), {})
+    assert client.calls[0] == ("update_leverage", ("ETH", 10, True), {})
     entry = client.calls[1]
     assert entry[0:3] == ("alo", "ETH", True)
-    assert round(entry[3], 5) == 0.33333
+    assert round(entry[3], 5) == 3.33333
     assert store.load().orders.entry_oid is not None
 
 
@@ -405,7 +405,7 @@ def test_canonical_unhedge_long_releases_next_short_margin_reserve(tmp_path) -> 
         heartbeat=None,
     )
     assert gate.btc_short_reserve_usd == 0.0
-    assert abs(gate.total_required_usd - 18.832) < 1e-12
+    assert abs(gate.total_required_usd - 14.416) < 1e-12
     assert gate.allowed is True
 
 
@@ -636,7 +636,7 @@ def test_run_once_dry_uses_one_injected_account_and_eth_signal(tmp_path) -> None
         now_ms=1000,
     )
     assert "overlay dry_run" in out
-    assert "target_notional_usd': 600.0" in out
+    assert "target_notional_usd': 6000.0" in out
     assert account.snapshot_many_calls == 1
     assert not Path(cfg["strategy"]["overlay"]["state_path"]).exists()
 

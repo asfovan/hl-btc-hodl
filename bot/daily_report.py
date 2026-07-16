@@ -221,10 +221,10 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
     if btc_snapshot is not None and btc_price > 0.0:
         spot_btc = max(0.0, float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0))
         btc_inventory = spot_btc * btc_price
-        mult = max(0.0, _f(overlay_cfg.get("mult"), 0.10))
+        mult = max(0.0, _f(overlay_cfg.get("mult"), 1.0))
         out.target_notional_usd = mult * btc_inventory
         btc_leverage = max(1.0, _f((config.get("execution") or {}).get("leverage"), 10.0))
-        eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
+        eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 10.0))
         live_btc_long = max(0.0, float(getattr(btc_snapshot, "perp_long_qty", 0.0) or 0.0))
         long_tol = max(1e-5, spot_btc * 0.002)
         canonical_unhedge_long = bool(

@@ -518,7 +518,7 @@ def _entry_risk_gate(
     spot_btc = max(0.0, float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0))
     btc_inventory_usd = spot_btc * max(0.0, btc_price)
     btc_leverage = max(1.0, _f(execution.get("leverage"), 10.0))
-    eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
+    eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 10.0))
     live_btc_long = max(0.0, float(getattr(btc_snapshot, "perp_long_qty", 0.0) or 0.0))
     long_tol = max(1e-5, spot_btc * 0.002)
     canonical_unhedge_long = bool(
@@ -626,7 +626,7 @@ def _maintain_entry(config: dict[str, Any], overlay_cfg: dict[str, Any], client:
         if hasattr(client, "update_leverage"):
             client.update_leverage(
                 symbol,
-                int(_f(overlay_cfg.get("leverage"), 5.0)),
+                int(_f(overlay_cfg.get("leverage"), 10.0)),
                 True,
             )
         new_oid, new_cloid = _place_limit(client, symbol, True, want_size, order_px, reduce_only=False, cloid=cloid)

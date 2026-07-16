@@ -37,6 +37,14 @@ def test_production_profile_accepts_locked_unhedge_split() -> None:
     assert validate_config(cfg) is cfg
 
 
+@pytest.mark.parametrize(("key", "value"), [("mult", 0.10), ("leverage", 5)])
+def test_production_lock_rejects_overlay_size_or_leverage_drift(key: str, value) -> None:
+    cfg = copy.deepcopy(_production())
+    cfg["strategy"]["overlay"][key] = value
+    with pytest.raises(ValueError, match="production-locked"):
+        validate_config(cfg)
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value"),
     [

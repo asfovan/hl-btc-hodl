@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Research-only same-main-account ETH cross Overlay watcher. Production config
-# keeps it disabled; live entry also requires a recent dedicated main heartbeat.
+# Production same-main-account ETH cross Overlay watcher. Live entry requires
+# a recent dedicated main heartbeat plus account-mode and reserve gates.
 # Intended for a per-minute songshu
 # no_agent cron; the inner loop polls every few seconds and exits before the
 # next cron fire.

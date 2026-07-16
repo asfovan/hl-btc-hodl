@@ -28,7 +28,7 @@ strategy:
   naked_stop_pct: 5.0
   # unhedge_2x 固有语义：盘中 stop 先 reduce-only 平 LONG，split watcher 确认 filled 后补齐 SHORT。
   overlay:
-    # 用户批准当前 NAV 进行真实小资金灰度；仓位仍由 0.10 × UBTC 市值动态决定。
+    # 原 Overlay 定义：ETH 名义严格等于 1.0 × UBTC 市值。
     enable: true
     symbol: ETH
     account_scope: main
@@ -36,11 +36,11 @@ strategy:
     main_engine_max_age_seconds: 1200
     allow_entry_when_hedged: false
     drop_trigger: 0.10
-    mult: 0.10
+    mult: 1.0
     sl: 0.05
     tp_ladder: [1.0, 1.5, 2.0]
     tp_splits: [0.50, 0.25, 0.25]
-    leverage: 5
+    leverage: 10
     sizing_basis: btc_spot_market_value
     min_operational_buffer_usd: 10.0
     state_path: data/eth_overlay_state.json
