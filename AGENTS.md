@@ -9,10 +9,13 @@
 - `NAKED_LONG`：只持 UBTC 现货；BTC 永续 LONG=0、SHORT=0。
 - `HEDGED`：保留 UBTC 现货，并持有与现货等额的 BTC 永续 SHORT；LONG=0。
 - 现货永不因状态切换卖出；平空后的可用正 USDC 在保留保证金后买入 UBTC。
-- 禁止生产启用 `unhedge_2x`、`reconcile_overlay`、`naked_stop_intrabar`、split watcher 或 ETH Overlay。
-- ETH Overlay 研究代码只能使用当前主账户、`ETH` perp、cross margin 与主账户凭据；禁止恢复旧的
-  独立子账户/独立 env/BTC Overlay 路径。未完成 report-only、绝对 USD cap review 和小额全生命周期验收前，
-  `overlay.enable=false` 且两个 notional cap 必须保持 0。
+- 禁止生产启用 `unhedge_2x`、`reconcile_overlay`、`naked_stop_intrabar` 或 split watcher。
+- ETH Overlay 已获准在当前 NAV 上进行同主账户小资金灰度：只能使用 `ETH` perp、cross margin 与主账户凭据；
+  禁止独立子账户/独立 env/BTC Overlay 路径。仓位严格为 `0.10 × UBTC数量 × BTC市价`，两个绝对
+  notional cap 固定为 0（语义=不限制），不得用固定 USD cap 截断 SPOT BTC 驱动的真实 sizing。
+- ETH 新 entry 必须同时满足：专用 heartbeat 新鲜、BTC=`NAKED_LONG`、`new_risk_allowed=true`、
+  unified 账户模式与 ratio 正常、可用 USDC 足以覆盖下一次 BTC full-short 初始保证金 + ETH 5x 初始保证金
+  + `$10` 运行缓冲。已有 ETH LONG 在门失效时只维护 reduce-only TP/SL，不自动砍仓。
 - 信号计算使用 UTC 1D 日线；UI、Telegram 和人工阅读时间显示使用 HKT/UTC+8。不得把显示时区反向写入信号日界。
 - 锁定参数：`base=15m`、`EMA=UTC 1d/21`、`TP=4%`、`SL=3%`、`naked_stop=5%`。
 - committed mainnet 配置必须保留 `execution.production_lock: true`；该锁会拒绝以上任何漂移。
@@ -37,11 +40,13 @@
 - no_agent 只读日报任务：`a797c93f27ad`。
 - 主引擎推荐 cron：`1,16,31,46 * * * *`，命令必须包含主引擎的 `--execute` 第二闸。
 - split watcher 即使被误启动，也必须同时满足 `variant=unhedge_2x` 和 CLI `--execute` 才可能执行；P0 配置会先阻断。
-- ETH Overlay watcher 在 production lock 下不可启用；研究代码即使运行也必须通过专用主引擎 heartbeat、
+- ETH Overlay watcher 已获准用于小资金灰度；live 必须通过专用主引擎 heartbeat、
   `NAKED_LONG` 状态门、同账户保证金门，并与主引擎共用账户变更锁。heartbeat 失效时 FLAT 撤 entry，
   已有 LONG 只维护 reduce-only TP/SL。
 
-部署或恢复前必须核对真实账户：UBTC 现货存在、BTC LONG=0；NAKED_LONG 时 SHORT=0，HEDGED 时 SHORT≈UBTC；BTC 挂单符合当前状态。不能只看本地 JSON 或 Dashboard。
+部署或恢复前必须核对真实账户：UBTC 现货存在、BTC LONG=0；NAKED_LONG 时 BTC SHORT=0，HEDGED 时
+BTC SHORT≈UBTC；ETH 只能为 flat 或 Overlay LONG，ETH SHORT 永远非法；BTC/ETH 挂单必须属于各自命名空间。
+不能只看本地 JSON 或 Dashboard。
 
 ## GAP、网络和成交规则
 
@@ -79,4 +84,4 @@
 bash -n scripts/*.sh
 ```
 
-部署后先 report-only/日报验收，再只恢复主引擎；split watcher 和 ETH Overlay watcher 不随主引擎恢复。
+部署后先 report-only/日报验收，再分别恢复主引擎与 ETH Overlay watcher；split watcher 始终不恢复。

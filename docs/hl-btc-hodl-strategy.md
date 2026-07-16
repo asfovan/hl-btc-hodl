@@ -1,7 +1,7 @@
-# HL BTC-HODL 策略规范 v1（BTC base 定稿 / ETH 灰度候选）
+# HL BTC-HODL 策略规范 v1（BTC base 定稿 / ETH 小资金灰度）
 
-> 状态：**BTC base 主状态机已定；ETH Overlay 首轮组合回测已完成，开发与实盘验收尚未完成**。
-> 当前生产仍为 `base` 小资金灰度：`unhedge_2x=false`、ETH Overlay 关闭、split watcher 暂停。
+> 状态：**BTC base 主状态机已定；ETH Overlay 已完成组合回测、开发与 report-only，进入真实小资金灰度**。
+> 当前生产为 `base + ETH Overlay`：`unhedge_2x=false`、ETH 仅 NAKED_LONG 新入场、split watcher 禁用。
 >
 > 计价口径：**BTC 本位优先**；USD NAV、回撤、借款与账户级强平风险是生存约束。
 > 策略信号中的 `1d` 固定按 **UTC 00:00** 切日；Dashboard、Telegram 与人工阅读使用
@@ -22,8 +22,8 @@
 剔除外部现金流后的期末真净 BTC。**
 
 `hl-btc-hodl` 的 BTC base 逻辑与 `btc-hodl` 相同，但当前生产**不启用 `unhedge_2x`**：
-`NAKED_LONG` 只有 UBTC 现货，不叠加 BTC 永续多腿。拟议中的 ETH Overlay 是同一主账户内、使用
-不同标的 ETH perp 的额外进攻腿；它不是当前生产事实，也不能继承 `btc-hodl` 的 BTC Overlay 回测结果。
+`NAKED_LONG` 只有 UBTC 现货，不叠加 BTC 永续多腿。ETH Overlay 是同一主账户内、使用不同标的
+ETH perp 的额外进攻腿；它已进入小资金灰度，但不能继承 `btc-hodl` 的 BTC Overlay 回测结果。
 
 策略接受较深的 USD 本位浮亏，并以“账户总体不会爆仓、深熊由人工识别和去风险”为重要运行假设。
 这是一项明确的尾部风险选择，不代表交易所强平风险消失，也不允许在数据、真仓或订单状态不可信时继续加仓。
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- |
 | `base` | UBTC spot；BTC perp flat | UBTC spot + BTC SHORT≈spot | **当前生产基线**；BTC 状态机与参数沿用已验证 base |
 | `unhedge_2x` | UBTC spot + BTC perp LONG≈spot | UBTC spot + BTC SHORT≈spot | 本仓当前禁用；不是生产收益承诺 |
-| `base + ETH Overlay` | base + ETH FLAT/LONG | base hedge + ETH FLAT/LONG | 同账户 cross 灰度候选；首轮回测完成，待开发和小额验收 |
+| `base + ETH Overlay` | base + ETH FLAT/LONG | base hedge + ETH FLAT/LONG | **当前小资金灰度**；同账户 unified/cross，待全生命周期验收 |
 | `unhedge_2x + ETH Overlay` | 约 2x BTC 多头 + ETH FLAT/LONG | BTC hedge + ETH FLAT/LONG | 高风险研究组；当前不进入生产 |
 
 本表只说明结构和证据状态，不是赢家总表。`btc-hodl` 中任何 `unhedge_2x`、split 或 BTC Overlay 的
@@ -44,11 +44,11 @@
 
 | FSM | UBTC 现货 | BTC perp LONG | BTC perp SHORT | ETH perp | 账户方向语义 |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `NAKED_LONG` | `spot_btc > 0` | 0 | 0 | 0 | BTC 现货 1x 裸多 |
-| `HEDGED` | `spot_btc > 0` | 0 | `≈ spot_btc` | 0 | BTC 方向近似对消 |
+| `NAKED_LONG` | `spot_btc > 0` | 0 | 0 | FLAT/LONG | BTC 现货 1x 裸多，可叠 ETH 灰度多腿 |
+| `HEDGED` | `spot_btc > 0` | 0 | `≈ spot_btc` | FLAT/LONG | BTC 方向近似对消，已有 ETH LONG 可继续退出维护 |
 
-在 ETH Overlay 正式完成回测、开发、配置与生产 gate 前，任何 ETH 仓位都不属于当前合法生产状态。
-Dashboard 只负责展示；生产真值必须由 Hyperliquid 账户 snapshot 与本地 FSM 共同确认。
+ETH SHORT 永远非法；ETH LONG 必须能由 Hyperliquid 真仓与 `eth_overlay_state.json` 双重解释。
+Dashboard 只负责展示，不是真值源。
 
 ---
 
@@ -84,7 +84,7 @@ Dashboard 只负责展示；生产真值必须由 Hyperliquid 账户 snapshot �
 - 现货底仓不因正常状态切换或普通浮亏自动卖出。
 - 当前 `base` 用 BTC SHORT 做阶段性保护；它不是永久空仓，也不是现货止损。
 - 对高波动增强腿的基本假设是“整个共享保证金账户能够承受波动”，而不是给单腿配置 isolated 小金库。
-- 未来 ETH Overlay 采用同一主账户 cross；当前先评估 unified account，达到资格并完成专门验收后才考虑 PM。
+- ETH Overlay 采用同一主账户 unified/cross；达到资格并完成专门验收后才考虑 PM。
 - 普通风险阈值原则上只冻结**新增风险**并告警，不因短时浮亏自动砍掉已有长期仓位。
 - 人工避深熊是策略运行域假设，必须在回测中测试人工响应延迟；它不能被写成无延迟、无成本的理想信号。
 - 数据断档、网络超时、余额未知、真仓冲突或订单终态未知属于执行安全问题，必须 fail-closed；“跌了死扛”
@@ -146,7 +146,7 @@ BTC 多腿。因此：
 - 未来若要启用 `unhedge_2x`，必须先完成 HL 专项回测，修改 `AGENTS.md` P0 与 production lock，并重新验收
   BTC 净仓切换，不能只改一个 YAML 开关。
 
-### 2.3 ETH Overlay 候选状态机（未定档、未启用）
+### 2.3 ETH Overlay 灰度状态机（已启用小资金验证）
 
 ETH Overlay 使用与 BTC perp 不同的 ETH perp，因此不会在交易所层面与 BTC SHORT 净额抵消；但它与
 BTC 主状态机共享同一个账户权益和保证金池。
@@ -175,8 +175,8 @@ BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 
 生命周期边界：
 
-- 不使用独立 ETH 子账户，不使用 isolated margin；候选架构为同一账户 ETH cross。
-- 当前小资金阶段只研究 unified account；未来 PM 必须通过独立迁移 gate。
+- 不使用独立 ETH 子账户，不使用 isolated margin；当前为同一 unified 主账户 ETH cross。
+- 当前小资金阶段验证 unified account；未来 PM 必须通过独立迁移 gate。
 - 主引擎未成功运行或 heartbeat 过期时，不允许 ETH 新 entry 或加仓。
 - BTC `HEDGED` 时不允许 ETH 新 entry；已存在的 ETH LONG 可以随 BTC 状态变化继续按自身状态机维护。
 - heartbeat 故障本身不自动平掉已有 ETH LONG；已有仓如何退出由已定档状态机或人工 kill-switch 决定。
@@ -188,15 +188,15 @@ BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 | --- | --- | --- | --- |
 | `NAKED_LONG` | `FLAT` | BTC 现货裸多 | **当前生产合法** |
 | `HEDGED` | `FLAT` | BTC 方向近似中性 | **当前生产合法** |
-| `NAKED_LONG` | `LONG` | BTC 裸多 + ETH 多头 beta | 候选，当前非法 |
-| `HEDGED` | `LONG` | BTC 方向近似对冲，但仍有 ETH 多头 beta | 候选，当前非法 |
+| `NAKED_LONG` | `LONG` | BTC 裸多 + ETH 多头 beta | **小资金灰度合法** |
+| `HEDGED` | `LONG` | BTC 方向近似对冲，但仍有 ETH 多头 beta | **仅已有仓延续合法；禁止此状态新 entry** |
 
 `HEDGED + ETH LONG` 不是全组合 delta-neutral。后续组合回测必须使用 BTC 与 ETH 的真实相关性、beta、
 funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标记为整个账户已对冲。
 
 ### 2.5 已开发边界与仍待实盘裁决的问题
 
-同账户 ETH cross 执行代码已完成，但仍保持生产关闭。已落地的工程边界包括：
+同账户 ETH cross 执行代码已完成并进入小资金灰度。已落地的工程边界包括：
 
 - ETH sizing 使用 `0.10 × UBTC数量 × BTC市价` 的 USD 名义，再除以 ETH entry 价；
 - 主账户 BTC/ETH 一次逻辑 snapshot，禁止独立子账户、独立凭据和 isolated；
@@ -204,7 +204,8 @@ funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标�
 - 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、账户模式/ratio/USDC 储备通过时才允许 FLAT entry；
 - heartbeat/HEDGED/储备门失效时撤 FLAT entry；已有 ETH LONG 只维护 reduce-only TP/SL；
 - ETH watcher 与 BTC 主引擎共用账户变更锁；未知/人工 ETH 订单和 ETH SHORT 均 fail-closed；
-- production lock 继续强制 `overlay.enable=false`，两个绝对 USD cap 继续为 0。
+- production lock 锁定 ETH/main/cross、`mult=0.10`、SL5、仅 NAKED 入场；两个绝对 USD cap 为 0，
+  语义是**不设固定上限**，仓位完全按 SPOT BTC 市值动态伸缩。
 
 仍待实盘裁决：
 
@@ -284,24 +285,24 @@ BTC LTV=`0.5`、清算阈值=`0.75`、BTC/ETH 首档 MMR=`1.25%/2.0%`、maintena
 
 ### 3.5 开发与上线裁决
 
-本轮只批准把上述灰度候选作为**代码默认但关闭的研究配置**：
+本轮批准上述候选进入**当前 NAV 小资金实盘灰度**：
 
-- 开发、部署阶段 `overlay.enable=false`；
-- `max_order_notional_usd=0`、`max_position_notional_usd=0`；
-- 先 report-only 读取同一主账户 BTC/ETH/USDC 与 PM/unified 状态；
-- 根据实盘 snapshot 和用户补充 USDC 后，再单独确认首轮绝对 USD 上限；
+- `overlay.enable=true`，但仍必须由 watcher 的显式 `--execute` 作为第二闸；
+- `max_order_notional_usd=0`、`max_position_notional_usd=0` 表示无固定 USD cap；
+- 真实名义始终为 `0.10 × UBTC数量 × BTC市价`，ETH 数量再按 entry 价换算；
+- 保留真实保证金门：下一次 BTC full-short 初始保证金 + ETH 5x 初始保证金 + `$10` 缓冲；
 - 在真实 entry、TP1/TP2/TP3、SL、暂停恢复全部验收前，不得称为生产赢家或扩大仓位。
 
-截至 2026-07-16，代码与单元/集成测试阶段已完成：全仓 `146 passed`，并覆盖 BTC/ETH 同账户 snapshot、
+截至 2026-07-16，代码与单元/集成测试阶段已完成：全仓 `148 passed`，并覆盖 BTC/ETH 同账户 snapshot、
 BTC 市值 sizing、cross leverage、专用 heartbeat、HEDGED 禁入、GAP 不续租、Unified/PM ratio、USDC 储备、
 人工订单冻结、共享账户锁、partial TP 与 SL new-first。该结果只证明工程 gate 已实现，不等于实盘状态机已验收。
 
-下一 gate 仍是：部署关闭态代码 → 真实账户 report-only/日报对拍 → 用户确认绝对 USD cap → 小额自然 entry
-及 TP/SL/reset 全生命周期验收。未经过用户再次确认，不得打开 Overlay watcher 的实盘 `--execute`。
+下一 gate 是：部署动态 sizing 配置 → 恢复 ETH watcher → 等待自然 entry → 完成 partial fill、TP/SL/reset、
+暂停恢复全生命周期验收；在此之前不得提高 `mult=0.10`。
 
 ### 3.6 Unified 真实账户 report-only（2026-07-16 HKT）
 
-关闭态代码已部署到 VPS，生产配置仍为 `overlay.enable=false`、两个 cap=`0`。真实账户只读结果：
+关闭态代码已部署到 VPS；两个 cap=`0` 现定义为“不设固定上限”。真实账户只读结果：
 
 | 项目 | 结果 |
 | --- | ---: |
@@ -313,23 +314,22 @@ BTC 市值 sizing、cross leverage、专用 heartbeat、HEDGED 禁入、GAP 不�
 | BTC/ETH 市价（验收时） | 约 `$64,181 / $1,886.55` |
 | `0.10x` ETH target | 约 `$44.33` |
 
-以仅用于 report-only 的内存假设 `max_order=max_position=$50` 跑真实代码路径，得到：
+移除固定 cap，并按真实保证金需要重新跑 report-only，得到：
 
 ```text
-ETH entry line ≈ $1,697.90
-ETH qty        ≈ 0.02610
+ETH target     ≈ $44.30（随 UBTC 与 BTC 市价动态变化）
+ETH qty        ≈ 0.0261（随 ETH entry 价变化）
 heartbeat      = fresh / NAKED_LONG / new_risk_allowed=true
 account ratio  = 0.0%
-required USDC  ≈ $166.93
+required USDC  ≈ $63.17
 available USDC = $75.35
-shortfall      ≈ $91.58
-entry_allowed  = false
+shortfall      = $0
+entry_allowed  = true
 ```
 
-`required USDC` 包含约 `$44.33` 下一次 BTC full-short 保证金储备、`20% NAV` 基础储备、`$10`
-运行缓冲和约 `$8.86` ETH 5x 初始保证金。由于新增 USDC 也会增加 NAV 储备，按当时价格解固定点后，
-最低补充约 `$115` 才刚好过门；为价格变化和手续费留余量，首轮 `$50` cap 灰度建议至少补充 `$150`。
-该建议不是用户已批准 cap，价格变化后必须重新 report-only 计算。
+`required USDC` 包含约 `$44.3` 下一次 BTC full-short 初始保证金、约 `$8.9` ETH 5x 初始保证金和
+`$10` 运行缓冲。`available-after-maintenance` 已反映当前账户占用，因此不再额外叠加一层 `20% NAV`
+储备，避免重复计算同一 BTC hedge capacity。用户确认当前约 `$518` NAV 灰度金额在可承受范围内。
 
 验收同时确认：
 
@@ -338,6 +338,6 @@ entry_allowed  = false
 - Dashboard Open Positions 当前为 0、`overlay_state=null`，不会伪造 ETH 腿；未来真实 ETH 仓与本地
   Overlay 状态会分别展示。
 
-因此当前 gate 明确停在“用户补充 USDC，并再次确认首轮绝对 cap”。在此之前生产开关和调度保持不变。
+因此当前 gate 已推进到“启用 ETH watcher 并等待自然 entry”；固定 USD cap 不再属于策略参数。
 
 第 4 章及以后继续按后续实盘证据与 PM 迁移结果补充，不提前填写长期收益承诺。

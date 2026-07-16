@@ -219,13 +219,12 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         out.target_notional_usd = mult * btc_inventory
         order_cap = max(0.0, _f(overlay_cfg.get("max_order_notional_usd"), 0.0))
         position_cap = max(0.0, _f(overlay_cfg.get("max_position_notional_usd"), 0.0))
-        out.capped_notional_usd = min(out.target_notional_usd, order_cap, position_cap)
-        nav_usd = max(0.0, float(getattr(btc_snapshot, "equity_usd", 0.0) or 0.0) + btc_inventory)
+        caps = [cap for cap in (order_cap, position_cap) if cap > 0]
+        out.capped_notional_usd = min([out.target_notional_usd, *caps])
         btc_leverage = max(1.0, _f((config.get("execution") or {}).get("leverage"), 10.0))
         eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
         out.reserve_required_usd = (
             btc_inventory / btc_leverage
-            + max(0.0, _f(overlay_cfg.get("min_base_reserve_ratio"), 0.20)) * nav_usd
             + max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
             + out.capped_notional_usd / eth_leverage
         )
@@ -477,7 +476,7 @@ def render_daily(r: DailyReport) -> str:
             f"USDC after-maint {_money(ov.usdc_available_after_maintenance)}"
         )
         L.append(
-            f"  target/cap {_money(ov.target_notional_usd)}/{_money(ov.capped_notional_usd)} · "
+            f"  target/planned {_money(ov.target_notional_usd)}/{_money(ov.capped_notional_usd)} · "
             f"reserve {_money(ov.reserve_required_usd)} · shortfall {_money(ov.reserve_shortfall_usd)}"
         )
         for flag in ov.flags:

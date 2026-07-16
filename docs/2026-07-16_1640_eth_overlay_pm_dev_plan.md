@@ -1,10 +1,10 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**首轮组合回测、代码改造、关闭态部署和 unified 真实账户 report-only 已完成；等待用户补充 USDC 并确认绝对 USD cap，当前生产基线未改变**。
+> 状态：**首轮组合回测、代码改造和 unified report-only 已完成；用户批准取消固定 USD cap，并以当前 NAV 进入真实小资金灰度**。
 >
 > 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
-> `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：小资金 `base` 灰度、ETH Overlay 未启用、
-> BTC split watcher paused。回测结论与代码完成状态已同步到主文档第 3 章；生产调度仍须按本文 gate 逐步推进。
+> `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：BTC 仍为 `base`，ETH Overlay 进入同账户小资金灰度，
+> BTC split watcher 禁用。回测、代码和 report-only 结论已同步到主文档第 3 章。
 >
 > 提案日期：2026-07-16 HKT。
 
@@ -97,7 +97,7 @@ ETH Overlay perp = cross
 collateral = shared USDC
 ```
 
-用户在真实测试前补充 USDC。代码必须在挂 ETH entry 前计算：
+当前账户可直接进入小资金灰度；代码在挂 ETH entry 前必须实时计算：
 
 ```text
 可用于 ETH 的 USDC
@@ -221,10 +221,11 @@ target_eth_qty = target_eth_notional_usd / eth_entry_order_price
 
 1. ETH `szDecimals` 向下取整；
 2. HL 最小名义额；
-3. `overlay.max_order_notional_usd`；
-4. `overlay.max_position_notional_usd`；
-5. unified/PM 账户级新增风险 gate；
-6. 已有 ETH LONG 与 bot-owned resting entry 的缺口扣减。
+3. unified/PM 账户级新增风险 gate；
+4. 已有 ETH LONG 与 bot-owned resting entry 的缺口扣减。
+
+`max_order_notional_usd` / `max_position_notional_usd` 保留为可选灾难熔断接口，但当前生产值为 0，
+语义是“不设固定 USD cap”，不得截断 SPOT BTC 驱动的 0.10x 动态 sizing。
 
 不再复用 `max_order_btc` 约束 ETH，避免把不同资产数量单位混在一起。
 
@@ -240,7 +241,7 @@ execution:
 
 strategy:
   overlay:
-    enable: false                 # 开发/部署初期仍关闭，实弹 gate 后单独启用
+    enable: true                  # 当前 NAV 小资金灰度
     symbol: ETH
     account_scope: main           # 禁止独立 env/子账户
     margin_mode: cross            # 禁止 isolated
@@ -256,9 +257,8 @@ strategy:
     allow_entry_when_hedged: false
 
     sizing_basis: btc_spot_market_value
-    max_order_notional_usd: 0     # review 后填写；0 表示禁止 mainnet 新单
-    max_position_notional_usd: 0  # review 后填写
-    min_base_reserve_ratio: 0.20
+    max_order_notional_usd: 0     # 0 = 无固定 cap，按 SPOT BTC 动态 sizing
+    max_position_notional_usd: 0  # 0 = 无固定 cap
 
     state_path: data/eth_overlay_state.json
     nav_store: data/eth_overlay_nav.jsonl
@@ -269,7 +269,6 @@ strategy:
 - `symbol=BTC`；
 - `account_scope!=main`；
 - `margin_mode=isolated`；
-- mainnet enable=true 但名义上限为 0/缺失；
 - heartbeat gate 关闭；
 - account mode 与配置不符；
 - PM 模式下 PM snapshot/ratio 不可读取。
@@ -537,7 +536,7 @@ BTC/ETH maintenance requirement
 - HL 官方 PM 代理：BTC LTV 0.5、清算阈值 0.75、BTC/ETH 首档 MMR 1.25%/2.0%、20U borrow offset 与借款本金。
 
 灰度候选：`drop10% / mult0.10 / SL5% / 仅 NAKED_LONG 新入场`。它不是长期生产赢家；只有完成
-同账户 report-only、真实 USDC/保证金 snapshot、全生命周期小额成交和故障恢复验收后，才允许打开 mainnet cap。
+同账户 report-only 与真实 USDC/保证金 snapshot 已通过；当前进入全生命周期小额成交和故障恢复验收。
 
 ## 14. 测试计划
 
@@ -584,20 +583,20 @@ bash -n scripts/*.sh
 3. 主文档和 AGENTS P0 同步新裁决；
 4. 当前 BTC 主引擎继续运行，ETH Overlay 不接生产。
 
-### Phase 1：代码部署但完全关闭
+### Phase 1：代码部署但完全关闭（已完成）
 
-1. `overlay.enable=false`、notional caps=0；
+1. `overlay.enable=false`；当时 caps=0 仅作关闭态配置；
 2. 本地/VPS 全量测试；
 3. report-only 读取同一账户 BTC/ETH/USDC；
 4. 核对 account mode、ETH size step、最小名义和 cross 设置；
 5. Dashboard/日报只显示，无订单。
 
-### Phase 2：补 USDC 与只读资金 gate
+### Phase 2：只读资金 gate（已完成）
 
-1. 用户向同一主账户补充 USDC；
-2. 重新读取真实 free/hold、BTC 下一次 full SHORT 所需保证金；
-3. 计算 ETH 灰度订单后的剩余储备；
-4. 不满足 review 锁定储备即不进入实弹。
+1. 读取真实 free/hold、BTC 下一次 full SHORT 所需保证金；
+2. 计算 ETH 灰度订单后的剩余储备；
+3. `available-after-maintenance` 覆盖 BTC short 初始保证金 + ETH 初始保证金 + `$10` 缓冲；
+4. 用户确认当前 NAV 灰度风险可承受，无需额外注资。
 
 ### Phase 3：受控执行冒烟
 
@@ -621,7 +620,7 @@ bash -n scripts/*.sh
 
 ### Phase 4：生产状态机自然触发
 
-1. 配置仍保守 notional cap；
+1. 配置使用 `0.10 × SPOT BTC 市值` 动态 sizing，不设固定 USD cap；
 2. 先启动主引擎 heartbeat；
 3. 启动 ETH watcher；
 4. 让 FLAT anchor 与 entry 按真实 ETH 行情自然维护；
@@ -688,13 +687,13 @@ PM 资格满足后单独执行，见 §17；不能与 ETH Overlay 首次实弹�
 
 | ID | 决策 | 本文建议 |
 | --- | --- | --- |
-| D1 | 当前 unified account 是否先做 ETH cross 实盘 | **是**，补充 USDC 后先小额测试，不等待 PM |
+| D1 | 当前 unified account 是否先做 ETH cross 实盘 | **是**，当前 NAV 直接小额测试，不等待 PM |
 | D2 | ETH Overlay 是否使用同一主账户 | **是**，禁止独立子账户/独立 env |
 | D3 | ETH margin mode | **cross only**，禁止 isolated |
 | D4 | ETH Overlay 参数 | **首轮灰度=`10%/0.10x/SL5%/TP 1R-1.5R-2R`**；1.0x 与 no-SL 降为研究对照 |
-| D5 | 初始 `max_order_notional_usd` | 待用户指定；必须 ≥HL 最小名义且足够小 |
-| D6 | 初始 `max_position_notional_usd` | 待用户指定；首轮自然全生命周期验收前不扩大 |
-| D7 | unified 阶段最低 BTC 保证金储备 | 建议继续 `20% NAV` + 固定运行缓冲，回测/实盘只读后锁定 |
+| D5 | 初始 `max_order_notional_usd` | **0=不限制**；用户要求贴近真实 SPOT BTC 动态 sizing |
+| D6 | 初始 `max_position_notional_usd` | **0=不限制**；风险规模由 `mult=0.10` 与当前 UBTC 决定 |
+| D7 | unified 阶段最低 BTC 保证金储备 | **BTC full-short 初始保证金 + ETH 初始保证金 + `$10` 缓冲** |
 | D8 | heartbeat TTL | 建议 20 分钟，与 btc-hodl 一致 |
 | D9 | HEDGED 状态是否允许 ETH 新 entry | **不允许**；已持 ETH 可继续维护，但只有 BTC `NAKED_LONG` 可新发车 |
 | D10 | 人工避深熊时已有 ETH LONG 的默认动作 | 普通 pause 不平仓；显式 deep-bear kill-switch 平 ETH 并禁止新 entry，恢复需人工确认 |
@@ -719,5 +718,5 @@ PM 资格满足后单独执行，见 §17；不能与 ETH Overlay 首次实弹�
 
 ---
 
-当前已完成关闭态代码与 P0 配置改造；后续仍不得在未完成 report-only、绝对 USD cap review 和用户再次确认前
-创建 ETH 订单、恢复 split watcher 或启用 ETH watcher 的实盘 `--execute`。
+当前已完成关闭态代码、report-only 与 P0 更新；用户已批准当前 NAV 动态 sizing 灰度。下一步允许启用 ETH
+watcher 的实盘 `--execute` 并等待自然 entry；split watcher 仍禁止恢复。

@@ -90,7 +90,6 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         "strategy.overlay.max_position_notional_usd",
         low=0.0,
     )
-    _number(overlay.get("min_base_reserve_ratio", 0.20), "strategy.overlay.min_base_reserve_ratio", low=0.0, high=1.0)
     _number(overlay.get("min_operational_buffer_usd", 10.0), "strategy.overlay.min_operational_buffer_usd", low=0.0)
     _number(
         overlay.get("max_unified_account_ratio_for_entry", 0.70),
@@ -120,18 +119,10 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("strategy.overlay.tp_splits must sum to 1")
     for value in ladder:
         _number(value, "strategy.overlay.tp_ladder[]", low=0.0)
-    if (
-        target == "mainnet"
-        and execution.get("production_lock", False)
-        and overlay.get("enable", False)
-    ):
-        raise ValueError("strategy.overlay.enable is production-locked to false, got true")
     if overlay.get("enable", False):
         if not overlay.get("require_main_engine", True):
             raise ValueError("enabled overlay requires strategy.overlay.require_main_engine=true")
-        if max_order_notional <= 0 or max_position_notional <= 0:
-            raise ValueError("enabled overlay requires positive USD notional caps")
-        if max_order_notional > max_position_notional:
+        if max_order_notional > 0 and max_position_notional > 0 and max_order_notional > max_position_notional:
             raise ValueError("overlay max_order_notional_usd cannot exceed max_position_notional_usd")
 
     if "production_lock" in execution and not isinstance(execution.get("production_lock"), bool):
@@ -146,7 +137,6 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
             "strategy.naked_stop_pct": (float(strategy["naked_stop_pct"]), 5.0),
             "strategy.naked_stop_intrabar": (strategy.get("naked_stop_intrabar"), False),
             "execution.reconcile_overlay": (execution.get("reconcile_overlay"), False),
-            "strategy.overlay.enable": (overlay.get("enable", False), False),
             "strategy.overlay.symbol": (str(overlay.get("symbol") or "ETH"), "ETH"),
             "strategy.overlay.account_scope": (str(overlay.get("account_scope") or "main"), "main"),
             "strategy.overlay.margin_mode": (str(overlay.get("margin_mode") or "cross"), "cross"),
@@ -154,6 +144,10 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
             "strategy.overlay.mult": (mult, 0.10),
             "strategy.overlay.sl": (sl, 0.05),
             "strategy.overlay.allow_entry_when_hedged": (overlay.get("allow_entry_when_hedged", False), False),
+            "strategy.overlay.require_main_engine": (overlay.get("require_main_engine", True), True),
+            "strategy.overlay.leverage": (float(overlay.get("leverage", 5)), 5.0),
+            "strategy.overlay.max_order_notional_usd": (max_order_notional, 0.0),
+            "strategy.overlay.max_position_notional_usd": (max_position_notional, 0.0),
         }
         for name, (actual, expected) in locked.items():
             if actual != expected:

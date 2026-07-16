@@ -40,7 +40,8 @@ strategy:
   # This repo intentionally does not run constant-leverage rebalance.
   rebalance_enabled: false
   overlay:
-    enable: false
+    # 用户批准当前 NAV 进行真实小资金灰度；仓位仍由 0.10 × UBTC 市值动态决定。
+    enable: true
     symbol: ETH
     account_scope: main
     margin_mode: cross
@@ -54,9 +55,9 @@ strategy:
     tp_splits: [0.50, 0.25, 0.25]
     leverage: 5
     sizing_basis: btc_spot_market_value
+    # 0 = 不设绝对 USD 上限；仓位严格按 mult × UBTC × BTC 市价动态伸缩。
     max_order_notional_usd: 0
     max_position_notional_usd: 0
-    min_base_reserve_ratio: 0.20
     min_operational_buffer_usd: 10.0
     max_unified_account_ratio_for_entry: 0.70
     max_portfolio_margin_ratio_for_entry: 0.70

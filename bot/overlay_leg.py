@@ -49,7 +49,6 @@ class EntryGate:
     account_mode: str
     available_after_maintenance_usd: float
     btc_short_reserve_usd: float
-    nav_reserve_usd: float
     operational_buffer_usd: float
     eth_initial_margin_usd: float
     total_required_usd: float
@@ -62,7 +61,6 @@ class EntryGate:
             "account_mode": self.account_mode,
             "available_after_maintenance_usd": round(self.available_after_maintenance_usd, 8),
             "btc_short_reserve_usd": round(self.btc_short_reserve_usd, 8),
-            "nav_reserve_usd": round(self.nav_reserve_usd, 8),
             "operational_buffer_usd": round(self.operational_buffer_usd, 8),
             "eth_initial_margin_usd": round(self.eth_initial_margin_usd, 8),
             "total_required_usd": round(self.total_required_usd, 8),
@@ -394,12 +392,13 @@ def _desired_entry_size(config: dict[str, Any], overlay_cfg: dict[str, Any], sna
         0.0,
         float(getattr(snapshot, "perp_long_qty", 0.0) or 0.0) * eth_price,
     )
-    position_room = max(0.0, position_cap - current_notional) if position_cap > 0 else 0.0
-    caps = [cap for cap in (order_cap, position_room) if cap > 0]
-    cap = min(caps) if len(caps) == 2 else 0.0
-    if cap <= 0:
-        want_notional = 0.0
-    elif want_notional > cap:
+    caps: list[float] = []
+    if order_cap > 0:
+        caps.append(order_cap)
+    if position_cap > 0:
+        caps.append(max(0.0, position_cap - current_notional))
+    cap = min(caps) if caps else None
+    if cap is not None and want_notional > cap:
         warnings.append(f"overlay USD cap clipped notional {want_notional:.2f}->{cap:.2f}")
         want_notional = cap
     size = want_notional / eth_price if eth_price > 0 else 0.0
@@ -437,22 +436,20 @@ def _entry_risk_gate(
     btc_inventory_usd = spot_btc * max(0.0, btc_price)
     btc_leverage = max(1.0, _f(execution.get("leverage"), 10.0))
     eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
-    nav_usd = max(
-        0.0,
-        float(getattr(btc_snapshot, "equity_usd", 0.0) or 0.0) + btc_inventory_usd,
-    )
     btc_short_reserve = btc_inventory_usd / btc_leverage
-    nav_reserve = max(0.0, _f(overlay_cfg.get("min_base_reserve_ratio"), 0.20)) * nav_usd
     operational_buffer = max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
     eth_initial_margin = max(0.0, order_notional) / eth_leverage
-    total_required = btc_short_reserve + nav_reserve + operational_buffer + eth_initial_margin
+    # available-after-maintenance already reflects current account usage. Reserve
+    # only the two real future initial-margin needs plus an operating buffer; an
+    # extra NAV-percentage reserve would double-count the same BTC hedge capacity.
+    total_required = btc_short_reserve + operational_buffer + eth_initial_margin
 
     if available <= 0.0:
         reasons.append("USDC available-after-maintenance unavailable")
     elif available + 1e-9 < total_required:
         reasons.append(f"USDC reserve shortfall:{total_required - available:.2f}")
     if order_notional <= 0.0:
-        reasons.append("ETH notional cap is closed")
+        reasons.append("ETH target notional is zero")
 
     ratio: float | None
     if expected_mode == "portfolio_margin":
@@ -473,7 +470,6 @@ def _entry_risk_gate(
         account_mode=account_mode,
         available_after_maintenance_usd=available,
         btc_short_reserve_usd=btc_short_reserve,
-        nav_reserve_usd=nav_reserve,
         operational_buffer_usd=operational_buffer,
         eth_initial_margin_usd=eth_initial_margin,
         total_required_usd=total_required,
