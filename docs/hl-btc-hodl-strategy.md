@@ -40,10 +40,10 @@ ETH perp 的额外进攻腿；它已进入小资金灰度，但不能继承 `btc
 
 | 方案 | 形态 | 四窗结果摘要 | 尾部与保证金 | 当前定位 |
 | --- | :---: | --- | --- | --- |
-| BTC `base` | UBTC spot + 阶段性 BTC SHORT | 真净 BTC：NOBEAR `1.5295`；EX_W6 `1.3901`；FULL_W6 `1.9542`；W6_ONLY `1.4335` | 四窗最差 U-MDD `−34.4%`；无 BTC 永续多腿 | **BTC 生产基线**，不是 ETH 扫参项 |
-| ✅ `base + ETH drop10%/mult0.10/SL5` | base + 现货 BTC 市值 `0.10x` 的 ETH LONG；仅 NAKED 新入场 | 相对 base：NOBEAR `+1.8%`；EX_W6 `+2.4%`；FULL_W6 `+1.4%`；W6_ONLY `−0.9%` | 四窗 PM 代理均未触线；最坏 ratio `60.04%`；2022 深熊相对 base `−5.4%` | **24 格参数网格第 1 / 当前小资金灰度赢家**；尚非长期生产赢家 |
-| ETH no-SL / 高倍数组 | 更长期死扛或更大 ETH beta | 部分无熊窗收益更高，但 W6 新发车明显更差 | `1.0x` 的部分组合触 PM 代理风险线；无 SL 尾部显著扩大 | **已降级为研究对照**，当前禁止替代灰度参数 |
-| `unhedge_2x + ETH Overlay` | 约 2x BTC 多头再叠 ETH LONG | 历史对照中无熊窗可能更高 | 完整窗部分方案触线，且 HL 当前不具备独立 BTC 多腿生产许可 | **当前禁用** |
+| BTC `base` | UBTC spot + 阶段性 BTC SHORT | NOBEAR `1.53x BTC / 2.84x U`；EX_W6 `1.39x BTC / 9.23x U`；全窗 U-MDD `−34.4%` | 无 BTC 永续多腿；W6_ONLY `1.43x BTC / 0.80x U` | **BTC 生产基线**，不是 ETH 扫参项 |
+| ✅ `base + ETH drop10%/mult0.10/SL5` | base + 现货 BTC 市值 `0.10x` 的 ETH LONG；仅 NAKED 新入场 | NOBEAR `1.56x BTC / 2.90x U`（vs base `+1.8%`）；EX_W6 `1.42x BTC / 9.46x U`（`+2.4%`）；全窗 U-MDD `−33.9%` | FULL_W6 `+1.4%`、W6_ONLY `−0.9%`；最坏 PM ratio `60.04%`；2022 深熊 `−5.4%` | **24 格参数网格第 1 / 当前小资金灰度赢家**；尚非长期生产赢家 |
+| ETH no-SL / 高倍数组 | 更长期死扛或更大 ETH beta | 代表性 `drop10%/mult1.00/noSL`：NOBEAR `+16.9%`；EX_W6 `+64.6%`；W6_ONLY `−80.9%`；W6 U-MDD `−94.2%` | `1.0x` 的部分组合触 PM 代理风险线；无 SL 尾部显著扩大 | **已降级为研究对照**，当前禁止替代灰度参数 |
+| `unhedge_2x + ETH Overlay` | 约 2x BTC 多头再叠 ETH LONG | 代表性 split+ETH SL5：NOBEAR `3.95x BTC / 7.35x U`；EX_W6 `9.35x BTC / 62.10x U`；全窗 U-MDD `−99.4%` | 完整窗方案触线，且 HL 当前不具备独立 BTC 多腿生产许可 | **当前禁用** |
 
 “赢家”只表示在本轮冻结的 24 格网格和排序规则中排名第一，不表示参数已经覆盖所有市场路径。
 当前生产仍以 `AGENTS.md` P0 为准：BTC=`base`、ETH=`0.10x/SL5/仅 NAKED 入场`、同账户 unified/cross；
