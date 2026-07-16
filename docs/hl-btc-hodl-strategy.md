@@ -299,4 +299,45 @@ BTC 市值 sizing、cross leverage、专用 heartbeat、HEDGED 禁入、GAP 不�
 下一 gate 仍是：部署关闭态代码 → 真实账户 report-only/日报对拍 → 用户确认绝对 USD cap → 小额自然 entry
 及 TP/SL/reset 全生命周期验收。未经过用户再次确认，不得打开 Overlay watcher 的实盘 `--execute`。
 
+### 3.6 Unified 真实账户 report-only（2026-07-16 HKT）
+
+关闭态代码已部署到 VPS，生产配置仍为 `overlay.enable=false`、两个 cap=`0`。真实账户只读结果：
+
+| 项目 | 结果 |
+| --- | ---: |
+| account mode | `unified` |
+| BTC FSM | `NAKED_LONG`，真实 BTC perp flat |
+| ETH perp | flat |
+| UBTC | `0.0069071822` |
+| USDC available-after-maintenance | `$75.354553` |
+| BTC/ETH 市价（验收时） | 约 `$64,181 / $1,886.55` |
+| `0.10x` ETH target | 约 `$44.33` |
+
+以仅用于 report-only 的内存假设 `max_order=max_position=$50` 跑真实代码路径，得到：
+
+```text
+ETH entry line ≈ $1,697.90
+ETH qty        ≈ 0.02610
+heartbeat      = fresh / NAKED_LONG / new_risk_allowed=true
+account ratio  = 0.0%
+required USDC  ≈ $166.93
+available USDC = $75.35
+shortfall      ≈ $91.58
+entry_allowed  = false
+```
+
+`required USDC` 包含约 `$44.33` 下一次 BTC full-short 保证金储备、`20% NAV` 基础储备、`$10`
+运行缓冲和约 `$8.86` ETH 5x 初始保证金。由于新增 USDC 也会增加 NAV 储备，按当时价格解固定点后，
+最低补充约 `$115` 才刚好过门；为价格变化和手续费留余量，首轮 `$50` cap 灰度建议至少补充 `$150`。
+该建议不是用户已批准 cap，价格变化后必须重新 report-only 计算。
+
+验收同时确认：
+
+- dry-run 零订单、零 Overlay 状态写；VPS 不存在 `eth_overlay_state.json`；
+- 主引擎 live tick 已写专用 heartbeat；
+- Dashboard Open Positions 当前为 0、`overlay_state=null`，不会伪造 ETH 腿；未来真实 ETH 仓与本地
+  Overlay 状态会分别展示。
+
+因此当前 gate 明确停在“用户补充 USDC，并再次确认首轮绝对 cap”。在此之前生产开关和调度保持不变。
+
 第 4 章及以后继续按后续实盘证据与 PM 迁移结果补充，不提前填写长期收益承诺。

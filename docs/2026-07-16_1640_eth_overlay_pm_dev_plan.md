@@ -1,6 +1,6 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**用户已批准按本文顺序推进；首轮组合回测、代码改造与本地测试已完成，尚未改变当前生产基线**。
+> 状态：**首轮组合回测、代码改造、关闭态部署和 unified 真实账户 report-only 已完成；等待用户补充 USDC 并确认绝对 USD cap，当前生产基线未改变**。
 >
 > 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
 > `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：小资金 `base` 灰度、ETH Overlay 未启用、
