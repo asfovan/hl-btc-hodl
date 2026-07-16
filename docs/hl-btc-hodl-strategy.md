@@ -1,13 +1,13 @@
-# HL BTC-HODL 策略规范 v1（结构定稿 / 扩展待回测）
+# HL BTC-HODL 策略规范 v1（BTC base 定稿 / ETH 灰度候选）
 
-> 状态：**BTC base 主状态机已定，ETH Overlay / PM 组合尚未完成回测与开发验收**。
+> 状态：**BTC base 主状态机已定；ETH Overlay 首轮组合回测已完成，开发与实盘验收尚未完成**。
 > 当前生产仍为 `base` 小资金灰度：`unhedge_2x=false`、ETH Overlay 关闭、split watcher 暂停。
 >
 > 计价口径：**BTC 本位优先**；USD NAV、回撤、借款与账户级强平风险是生存约束。
 > 策略信号中的 `1d` 固定按 **UTC 00:00** 切日；Dashboard、Telegram 与人工阅读使用
 > **HKT/UTC+8** 显示。显示时区不得反向改变信号日界。
 >
-> 本文是 `hl-btc-hodl` 仓唯一权威策略文档。当前只保留第 0～2 章；第 3 章及以后必须在
+> 本文是 `hl-btc-hodl` 仓唯一权威策略文档。第 3 章及以后必须在
 > `/home/asfos/projects/binance-backtest` 产生对应回测证据后逐步补充，不提前填写赢家、收益数字、
 > 锁定参数或生产结论。ETH Overlay 的工程提案见
 > [`2026-07-16_1640_eth_overlay_pm_dev_plan.md`](2026-07-16_1640_eth_overlay_pm_dev_plan.md)，
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- |
 | `base` | UBTC spot；BTC perp flat | UBTC spot + BTC SHORT≈spot | **当前生产基线**；BTC 状态机与参数沿用已验证 base |
 | `unhedge_2x` | UBTC spot + BTC perp LONG≈spot | UBTC spot + BTC SHORT≈spot | 本仓当前禁用；不是生产收益承诺 |
-| `base + ETH Overlay` | base + ETH FLAT/LONG | base hedge + ETH FLAT/LONG | 同账户 cross 候选；待组合回测、开发和小额灰度 |
+| `base + ETH Overlay` | base + ETH FLAT/LONG | base hedge + ETH FLAT/LONG | 同账户 cross 灰度候选；首轮回测完成，待开发和小额验收 |
 | `unhedge_2x + ETH Overlay` | 约 2x BTC 多头 + ETH FLAT/LONG | BTC hedge + ETH FLAT/LONG | 高风险研究组；当前不进入生产 |
 
 本表只说明结构和证据状态，不是赢家总表。`btc-hodl` 中任何 `unhedge_2x`、split 或 BTC Overlay 的
@@ -168,8 +168,9 @@ LONG
 FLAT
 ```
 
-第一版工程基线拟复用 `drop_trigger=10%`、`mult=1.0`、TP=`1R/1.5R/2R`、拆分=`50%/25%/25%`，
-并对照 `SL=5%` 与无 SL 死扛。以上只是待验证候选，**不是锁定赢家或生产参数**。ETH sizing 必须按
+首轮回测后的灰度候选为 `drop_trigger=10%`、`mult=0.10`、`SL=5%`、
+TP=`1R/1.5R/2R`、拆分=`50%/25%/25%`，且**只允许 BTC `NAKED_LONG` 时新开 ETH**。
+该组合是开发默认值，不是长期生产赢家；无 SL 与更高倍数继续只作研究对照。ETH sizing 必须按
 BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 
 生命周期边界：
@@ -177,6 +178,7 @@ BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 - 不使用独立 ETH 子账户，不使用 isolated margin；候选架构为同一账户 ETH cross。
 - 当前小资金阶段只研究 unified account；未来 PM 必须通过独立迁移 gate。
 - 主引擎未成功运行或 heartbeat 过期时，不允许 ETH 新 entry 或加仓。
+- BTC `HEDGED` 时不允许 ETH 新 entry；已存在的 ETH LONG 可以随 BTC 状态变化继续按自身状态机维护。
 - heartbeat 故障本身不自动平掉已有 ETH LONG；已有仓如何退出由已定档状态机或人工 kill-switch 决定。
 - 账户级风险不足时只拒绝新增风险并告警；订单、仓位或数据不可信时仍须停止交易动作。
 
@@ -192,16 +194,90 @@ BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 `HEDGED + ETH LONG` 不是全组合 delta-neutral。后续组合回测必须使用 BTC 与 ETH 的真实相关性、beta、
 funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标记为整个账户已对冲。
 
-### 2.5 回测前不得提前裁决的问题
+### 2.5 仍待开发与实盘裁决的问题
 
-- ETH Overlay 是否显著提高期末真净 BTC，以及收益来自择时、ETH beta 还是单纯加杠杆；
-- `SL=5%` 与无 SL 死扛在正常回撤、跳空和无反弹深熊中的差异；
-- BTC `HEDGED` 时是否允许新的 ETH entry；
-- unified 与 PM 下抵押折扣、borrow、利息、funding 和账户级清算差异；
-- 人工避深熊延迟 0/1/3/7 天对净值与强平路径的影响；
+- unified 实盘 snapshot 与 PM 官方公式代理的差异，以及实际可用 USDC 对首笔名义的限制；
+- 历史 utilization 不可得时，稳定币 borrow 利率高于最低 5% APY 的敏感性；
+- supply/borrow cap fallback、交易所真实强平顺序与实时 portfolio margin ratio；
+- 人工深熊信号如何下达、已有 ETH LONG 的明确 kill-switch 与恢复条件；
 - 是否有任何证据支持在 HL 恢复 `unhedge_2x`，以及它与 ETH Overlay 组合后的风险上限。
 
 ---
 
-第 3 章及以后将在组合回测完成后按证据逐步写入。未产生可复现报告前，不在本文创建“赢家总表”、
-“锁定参数”、“收益倍数”、“生产启用”或其他会把候选方案误写成既成事实的章节。
+## 3. ETH Overlay 首轮组合回测（灰度候选，不是生产赢家）
+
+原始证据：
+
+- 脚本：`/home/asfos/projects/binance-backtest/scripts/hl_btc_hodl_eth_overlay_backtest.py`
+- 报告：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-16_hl-btc-hodl_eth-overlay_aligned-sweep.md`
+- 数据补齐脚本：`/home/asfos/projects/binance-backtest/scripts/download_hodl_symbol_gap.py`
+
+### 3.1 数据与窗口
+
+BTC/ETH 5m K 线与 funding 已补齐并校验连续性。主裁决窗口严格对齐 `btc-hodl` Overlay 口径，
+全部为独立冷启动、左闭右开：
+
+| 窗口 | UTC 起点 | UTC 终点 | 用途 |
+| --- | --- | --- | --- |
+| `NOBEAR` | 2024-03-01 | 2025-10-01 | 2024 无深熊主窗 |
+| `EX_W6` | 2023-01-09 | 2025-10-01 | 2023 对齐无深熊主窗 |
+| `FULL_W6` | 2023-01-09 | 2026-06-08 | 完整带 W6 深熊 |
+| `W6_ONLY` | 2025-10-01 | 2026-06-08 | W6 深熊独立新发车 |
+
+另以 2021-10 数据预热，独立运行 `2022-01-01→2023-01-09` 历史深熊；该窗只用于压力测试，
+不改变上述主窗口或 UTC EMA 口径。
+
+### 3.2 灰度候选
+
+参数网格为 `drop={10%,15%,20%}` × `mult={0.10,0.25,0.50,1.00}` × `SL={off,5%}`。
+按“四窗 PM 代理不触线 → 两个无熊窗均跑赢 base → 最差窗尽量少损失 → 再看收益”排序，第一名为：
+
+```yaml
+symbol: ETH
+drop_trigger: 0.10
+mult: 0.10
+sl: 0.05
+tp_ladder: [1.0, 1.5, 2.0]
+tp_splits: [0.50, 0.25, 0.25]
+allow_entry_when_hedged: false
+```
+
+| 窗口 | 相对 base 真净 BTC | 结果解释 |
+| --- | ---: | --- |
+| `NOBEAR` | `+1.8%` | 无熊窗小幅增益 |
+| `EX_W6` | `+2.4%` | 长无熊窗小幅增益 |
+| `FULL_W6` | `+1.4%` | 完整带熊仍略高于 base |
+| `W6_ONLY` | `−0.9%` | 深熊新发车略差，但未触 PM 代理风险线 |
+
+该候选最坏 PM ratio 代理约 `60.04%`，低于 `95%` 风险线。PM 代理使用 2026-07-16 官方口径：
+BTC LTV=`0.5`、清算阈值=`0.75`、BTC/ETH 首档 MMR=`1.25%/2.0%`、maintenance 包含
+`20 USDC` borrow offset 与稳定币借款本金。它仍不能替代实盘 PM snapshot。
+
+### 3.3 已证伪或降级的路径
+
+- **`mult=1.0` 不作为灰度默认。**资金占用、借款和深熊损失过大；部分组合触 PM 代理风险线。
+- **BTC `HEDGED` 时禁止 ETH 新 entry。**`SL5/mult1.0` 的四窗 A/B 中，只在 NAKED 入场均明显更优；
+  已有 ETH 仓位不因 BTC 进入 HEDGED 自动平仓。
+- **无 SL 不作为灰度默认。**它在部分无熊窗更高，但 W6 新发车和高 ETH beta 下尾部显著更差。
+- **`unhedge_2x + ETH` 不进入当前生产。**仅历史对照，部分完整窗已触 PM 代理风险线。
+
+### 3.4 压力测试边界
+
+- 灰度候选在 SL 额外滑点 `5/50/100bp` 下均未触 PM 代理风险线；1% SL 成交劣化后完整窗增益基本消失。
+- W6 中将 ETH 路径放大至 beta=`1.5`，灰度候选仍未触线，但会进一步损失 ETH 腿收益。
+- 2022 历史深熊中，灰度候选相对 base 真净 BTC `−5.4%`、U-MDD `−63.8%`，未触 PM 代理风险线；
+  `mult=1.0/SL5` 则触线，进一步否决 1.0x 灰度。
+- 人工避熊回测证明“及时关闭并禁止 ETH 新仓”可以显著改善带熊全窗，但真实人工信号不存在完美预知，
+  因此不能把该结果混入常驻策略收益。
+
+### 3.5 开发与上线裁决
+
+本轮只批准把上述灰度候选作为**代码默认但关闭的研究配置**：
+
+- 开发、部署阶段 `overlay.enable=false`；
+- `max_order_notional_usd=0`、`max_position_notional_usd=0`；
+- 先 report-only 读取同一主账户 BTC/ETH/USDC 与 PM/unified 状态；
+- 根据实盘 snapshot 和用户补充 USDC 后，再单独确认首轮绝对 USD 上限；
+- 在真实 entry、TP1/TP2/TP3、SL、暂停恢复全部验收前，不得称为生产赢家或扩大仓位。
+
+第 4 章及以后继续按后续实盘证据与 PM 迁移结果补充，不提前填写长期收益承诺。

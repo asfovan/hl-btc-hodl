@@ -1,10 +1,10 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**待用户 review，未批准开发，未改变当前生产基线**。
+> 状态：**用户已批准按本文顺序推进；首轮组合回测与扫参已完成，尚未改变当前生产基线**。
 >
-> 本文是开发/改造提案，不是新的权威策略裁决。当前生产仍以
+> 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
 > `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：小资金 `base` 灰度、ETH Overlay 未启用、
-> BTC split watcher paused。用户 review 本文并明确进入开发后，才同步修改主文档、P0、代码、配置和生产调度。
+> BTC split watcher paused。回测结论已同步到主文档第 3 章；代码、配置、P0 与生产调度仍须按本文 gate 逐步修改。
 >
 > 提案日期：2026-07-16 HKT。
 
@@ -27,7 +27,7 @@
 4. 正式扩资且满足资格后，将同一账户迁移为 **portfolio margin（PM）**；ETH Overlay 继续使用 cross，共享 BTC/USDC 等组合抵押品。
 5. 采用该架构的前提是接受整个组合账户的尾部风险：赌账户总体不会爆仓，并由人工在深熊阶段切换/降风险/暂停。
 6. 自动风险控制只负责：数据错误、真仓错误、重复订单、错误加仓和保证金不足时拒绝**新增**风险；不因正常浮亏、单腿强平距离或 isolated 预算耗尽而自动割掉已有 ETH LONG。
-7. 原 Overlay 状态机的策略级 TP/SL 是否保留，与“账户是否 isolated”是两件事。为验证原状态机，本方案缺省保持现有 `drop 10% / mult 1.0 / SL 5% / TP 1R、1.5R、2R`，同时要求回测补跑“无 SL 死扛”对照；最终参数由 review/回测裁决。
+7. 原 Overlay 状态机的策略级 TP/SL 是否保留，与“账户是否 isolated”是两件事。首轮回测已将灰度默认收敛为 `drop 10% / mult 0.10 / SL 5% / TP 1R、1.5R、2R / 仅 NAKED_LONG 新入场`；1.0x 与无 SL 保留为研究对照。
 
 ## 1. 为什么 ETH 可以叠在 BTC 主引擎之上
 
@@ -149,13 +149,13 @@ unhedge_2x / HEDGED     = UBTC spot + BTC perp SHORT≈spot
 
 ### 4.2 ETH Overlay FSM
 
-缺省保持现有 Overlay 纯状态机：
+状态机结构保持不变，但新入场增加 BTC 状态门：
 
 ```text
 FLAT
   ├─ 维护 ETH 高水位 anchor
   └─ ETH 跌至 anchor × (1 - drop_trigger)
-         ↓ maker/cross entry
+         ↓ 仅 BTC NAKED_LONG 且所有 gate 通过时 maker/cross entry
 LONG
   ├─ TP1 = entry + 1R，平 50%
   ├─ TP2 = entry + 1.5R，平 25%
@@ -163,21 +163,24 @@ LONG
   └─ SL = entry × (1 - sl)，平剩余并重置 anchor
 ```
 
-其中 `R=drop_trigger`。参数缺省提案：
+其中 `R=drop_trigger`。首轮回测后的开发默认：
 
 ```yaml
 drop_trigger: 0.10
-mult: 1.0
+mult: 0.10
 sl: 0.05
 tp_ladder: [1.0, 1.5, 2.0]
 tp_splits: [0.50, 0.25, 0.25]
 ```
 
-为尊重“跌了死扛”的风险哲学，回测必须增加：
+首轮回测已完成以下对照：
 
 - `sl=0` 无策略 SL；
 - `sl=5%` 当前状态机；
-- SL 遭遇跳空/未成交、仓位继续承受下跌的压力路径。
+- SL 遭遇 5/50/100bp 滑点、完全未成交与 ETH beta 放大路径；
+- `HEDGED` 允许/禁止新 entry A/B。
+
+裁决：灰度采用 `SL=5%`、`mult=0.10`，BTC `HEDGED` 时禁止新 entry；已持 ETH LONG 不因 BTC 状态切换自动平仓。
 
 这三组结果由用户 review 后决定生产 ETH Overlay 是否保留 SL。账户层面无论哪组都不使用 isolated liquidation stop。
 
@@ -245,11 +248,12 @@ strategy:
     main_engine_max_age_seconds: 1200
 
     drop_trigger: 0.10
-    mult: 1.0
+    mult: 0.10
     sl: 0.05
     tp_ladder: [1.0, 1.5, 2.0]
     tp_splits: [0.50, 0.25, 0.25]
     leverage: 5
+    allow_entry_when_hedged: false
 
     sizing_basis: btc_spot_market_value
     max_order_notional_usd: 0     # review 后填写；0 表示禁止 mainnet 新单
@@ -516,6 +520,25 @@ BTC/ETH maintenance requirement
 
 回测输出必须明确：收益提高来自 ETH beta、择时、funding 还是额外杠杆，不能只看期末倍数。
 
+### 13.5 首轮回测完成记录（2026-07-16）
+
+证据位于：
+
+- `/home/asfos/projects/binance-backtest/scripts/hl_btc_hodl_eth_overlay_backtest.py`
+- `/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-16_hl-btc-hodl_eth-overlay_aligned-sweep.md`
+
+完成项：
+
+- BTC/ETH 5m 与 funding 对齐到 2021-10，主窗口仍严格使用 2023-01-09 起点；
+- NOBEAR、EX_W6、FULL_W6、W6_ONLY 四窗独立冷启动；
+- 2022-01-01→2023-01-09 历史深熊独立压力窗；
+- BTC base 与 unhedge_2x split 在 ETH off 时逐窗对拍既有模拟器；
+- `drop × mult × SL` 24 格扫参、HEDGED entry A/B、人工避熊延迟、SL 滑点/未成交、ETH beta 压力；
+- HL 官方 PM 代理：BTC LTV 0.5、清算阈值 0.75、BTC/ETH 首档 MMR 1.25%/2.0%、20U borrow offset 与借款本金。
+
+灰度候选：`drop10% / mult0.10 / SL5% / 仅 NAKED_LONG 新入场`。它不是长期生产赢家；只有完成
+同账户 report-only、真实 USDC/保证金 snapshot、全生命周期小额成交和故障恢复验收后，才允许打开 mainnet cap。
+
 ## 14. 测试计划
 
 ### 14.1 纯函数
@@ -668,13 +691,13 @@ PM 资格满足后单独执行，见 §17；不能与 ETH Overlay 首次实弹�
 | D1 | 当前 unified account 是否先做 ETH cross 实盘 | **是**，补充 USDC 后先小额测试，不等待 PM |
 | D2 | ETH Overlay 是否使用同一主账户 | **是**，禁止独立子账户/独立 env |
 | D3 | ETH margin mode | **cross only**，禁止 isolated |
-| D4 | ETH Overlay 参数 | 第一版保持现有 `10%/1.0x/SL5%/TP 1R-1.5R-2R`，回测加 no-SL 对照 |
+| D4 | ETH Overlay 参数 | **首轮灰度=`10%/0.10x/SL5%/TP 1R-1.5R-2R`**；1.0x 与 no-SL 降为研究对照 |
 | D5 | 初始 `max_order_notional_usd` | 待用户指定；必须 ≥HL 最小名义且足够小 |
 | D6 | 初始 `max_position_notional_usd` | 待用户指定；首轮自然全生命周期验收前不扩大 |
 | D7 | unified 阶段最低 BTC 保证金储备 | 建议继续 `20% NAV` + 固定运行缓冲，回测/实盘只读后锁定 |
 | D8 | heartbeat TTL | 建议 20 分钟，与 btc-hodl 一致 |
-| D9 | HEDGED 状态是否允许 ETH 新 entry | 本文缺省允许，因为 Overlay 正交；必须由组合回测确认 |
-| D10 | 人工避深熊时已有 ETH LONG 的默认动作 | 待用户明确；普通 pause 缺省不平仓 |
+| D9 | HEDGED 状态是否允许 ETH 新 entry | **不允许**；已持 ETH 可继续维护，但只有 BTC `NAKED_LONG` 可新发车 |
+| D10 | 人工避深熊时已有 ETH LONG 的默认动作 | 普通 pause 不平仓；显式 deep-bear kill-switch 平 ETH 并禁止新 entry，恢复需人工确认 |
 | D11 | PM 切换时机 | ETH unified 全链路验收完成、账户满足资格后单独迁移 |
 
 ## 19. 开发完成验收标准
