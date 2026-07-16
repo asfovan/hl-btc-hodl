@@ -1,6 +1,6 @@
 # hl-btc-hodl 生产策略与运维规范
 
-> 状态：2026-07-16 全面审计后定档。本文是本仓唯一权威策略文档。
+> 状态：2026-07-16 全面审计、修复、部署与生产恢复均已完成。本文是本仓唯一权威策略文档。
 >
 > 信号时区：UTC；展示时区：HKT/UTC+8。
 
@@ -185,9 +185,9 @@ split watcher 是历史 `unhedge_2x + intrabar naked_stop` 兼容路径，生产
 - 暂停主引擎与 split watcher；日报保持只读运行。
 - 平掉错误的真实 BTC 永续多腿 `0.0069 BTC @ 64,757`，orderId `496861807073`。
 - 止血后账户：约 `0.0069071822 UBTC`，BTC LONG=0、SHORT=0、BTC 挂单=0，即保守 base `NAKED_LONG`。
-- 部署前备份：`/home/ubuntu/backups/hl-btc-hodl/pre_base_restore_20260716T070132Z`；完成验收后删除。
+- 部署前备份：`/home/ubuntu/backups/hl-btc-hodl/pre_base_restore_20260716T070132Z`；生产验收后已删除。
 
-本轮修复覆盖上述所有代码路径，并加入 production lock、GAP freeze、真仓前后校验、网络重试、resync 工具及回归测试。
+本轮修复覆盖上述所有代码路径，并加入 production lock、GAP freeze、真仓前后校验、网络重试、resync 工具及回归测试。主引擎于 2026-07-16 16:01 HKT 恢复并完成首个 scheduled tick；split watcher 保持 paused，日报保持 active。
 
 ## 9. 运维流程
 
