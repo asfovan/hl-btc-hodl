@@ -1,6 +1,6 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**首轮组合回测、代码改造和 unified report-only 已完成；用户批准取消固定 USD cap，并以当前 NAV 进入真实小资金灰度**。
+> 状态：**首轮组合回测、代码改造和 unified report-only 已完成；动态 sizing 小资金灰度已上线，当前 FLAT 并挂自然回撤 ETH entry**。
 >
 > 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
 > `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：BTC 仍为 `base`，ETH Overlay 进入同账户小资金灰度，

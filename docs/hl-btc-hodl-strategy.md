@@ -340,4 +340,31 @@ entry_allowed  = true
 
 因此当前 gate 已推进到“启用 ETH watcher 并等待自然 entry”；固定 USD cap 不再属于策略参数。
 
+### 3.7 首轮实盘灰度启动（2026-07-16 HKT）
+
+ETH watcher 已按小资金灰度上线：
+
+| 项目 | 实际值 |
+| --- | --- |
+| no_agent task | `5d2bb126af99` |
+| schedule | `0,2-15,17-30,32-45,47-59 * * * *` |
+| Overlay FSM | `FLAT` |
+| ETH 真仓 | flat |
+| anchor | `$1,884.35` |
+| resting entry | BUY `0.0261 ETH @ $1,695.90` |
+| order oid | `496991838964` |
+| order namespace | `HODLETH-entry` cloid |
+| BTC FSM | `NAKED_LONG`，BTC perp flat |
+
+首轮 watcher 只挂自然 `anchor−10%` entry，没有追价成交。重复轮询与并发检查后交易所始终只有一张
+bot-owned ETH entry；没有 ETH position、TP 或 SL，符合 FLAT 状态语义。Dashboard 已显示 ETH Overlay
+`FLAT`、anchor 与 entry trigger，Open Positions 仍为 0。
+
+最初每分钟调度与主引擎分钟存在竞态：共享锁虽能防同时变更账户，但可能让主引擎整拍跳过。已修正为
+Overlay 主动避开 `:01/:16/:31/:46`，主引擎继续使用 `1,16,31,46 * * * *`；两者仍共享
+`/tmp/hl-btc-hodl_state_engine.lock` 作为第二层互斥。修正后主引擎已成功补跑并刷新 heartbeat。
+
+下一验收点是 entry 自然成交后的真实 ETH qty 对账、TP1/TP2/TP3 与 SL new-first 挂单；在完整 reset
+前不得提高 `mult=0.10`、切 PM 或恢复 `unhedge_2x`。
+
 第 4 章及以后继续按后续实盘证据与 PM 迁移结果补充，不提前填写长期收益承诺。
