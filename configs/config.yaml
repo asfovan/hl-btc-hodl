@@ -3,6 +3,7 @@ execution:
   execution_target: mainnet
   # committed production profile hard-lock；测试/研究配置可省略。
   production_lock: true
+  expected_account_mode: unified
   env_path: configs/.env.mainnet
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
@@ -14,6 +15,7 @@ execution:
   # engine auto-syncs manual UBTC spot fills and excludes bot-owned spot orders.
   cashflow_store: data/cashflows.jsonl
   cashflow_lookback_days: 3
+  main_heartbeat_path: data/main_engine_heartbeat.json
   # Per-route live hard guard; current UBTC stack is below 0.01 BTC.
   max_order_btc: 0.01
   # base 生产态禁止自动补 1x 永续多腿；该开关只供历史 unhedge_2x 代码路径。
@@ -39,22 +41,30 @@ strategy:
   rebalance_enabled: false
   overlay:
     enable: false
-    # Historical research path only. Even outside production_lock, live overlay
-    # freezes unless the main engine has written a recent FSM heartbeat.
-    require_main_heartbeat: true
-    main_heartbeat_max_age_minutes: 45
+    symbol: ETH
+    account_scope: main
+    margin_mode: cross
+    require_main_engine: true
+    main_engine_max_age_seconds: 1200
+    allow_entry_when_hedged: false
     drop_trigger: 0.10
-    mult: 1.0
+    mult: 0.10
     sl: 0.05
     tp_ladder: [1.0, 1.5, 2.0]
     tp_splits: [0.50, 0.25, 0.25]
     leverage: 5
+    sizing_basis: btc_spot_market_value
+    max_order_notional_usd: 0
+    max_position_notional_usd: 0
+    min_base_reserve_ratio: 0.20
+    min_operational_buffer_usd: 10.0
+    max_unified_account_ratio_for_entry: 0.70
+    max_portfolio_margin_ratio_for_entry: 0.70
     maker_fee: 0.0002
     taker_fee: 0.0005
     sl_slip: 0.0005
-    env_path: configs/.env.overlay
-    state_path: data/overlay_state.json
-    nav_store: data/overlay_nav.jsonl
+    state_path: data/eth_overlay_state.json
+    nav_store: data/eth_overlay_nav.jsonl
 
 risk:
   max_debt_ratio: 0.60

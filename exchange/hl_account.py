@@ -13,21 +13,32 @@ def _f(value: Any, default: float = 0.0) -> float:
 
 @dataclass(frozen=True)
 class AccountSnapshot:
+    symbol: str = "BTC"
     spot_btc: float = 0.0
     spot_usdc_total: float = 0.0
     spot_usdc_hold: float = 0.0
     spot_usdc_free: float = 0.0
+    spot_usdc_available_after_maintenance: float = 0.0
     perp_long_qty: float = 0.0
     perp_long_entry: float = 0.0
     perp_short_qty: float = 0.0
     perp_short_entry: float = 0.0
     perp_upl: float = 0.0
     equity_usd: float = 0.0
+    account_value_usd: float = 0.0
+    total_margin_used_usd: float = 0.0
+    total_notional_usd: float = 0.0
+    cross_maintenance_margin_used_usd: float = 0.0
+    unified_account_ratio: float | None = None
+    portfolio_margin_ratio: float | None = None
+    withdrawable_usd: float = 0.0
+    borrowed_usdc: float = 0.0
+    account_mode: str = ""
     long_stops: tuple[dict[str, Any], ...] = ()
 
 
 class HyperliquidAccountMonitor:
-    """Read-only HL account monitor for spot UBTC + BTC perp overlay."""
+    """Read-only HL account monitor for UBTC/USDC plus multi-asset perps."""
 
     def __init__(self, info: Any, account_address: str) -> None:
         self.info = info
@@ -38,6 +49,23 @@ class HyperliquidAccountMonitor:
 
     def spot_state(self) -> dict[str, Any]:
         return self.info.spot_user_state(self.address)
+
+    def account_mode(self) -> str:
+        fn = getattr(self.info, "query_user_abstraction_state", None)
+        if fn is None:
+            return "unknown"
+        raw = fn(self.address)
+        if isinstance(raw, dict):
+            raw = raw.get("abstraction") or raw.get("mode") or raw.get("type") or ""
+        value = str(raw or "")
+        normalized = value.replace("_", "").replace("-", "").lower()
+        if normalized in {"unified", "unifiedaccount"}:
+            return "unified"
+        if normalized in {"portfoliomargin", "portfolio"}:
+            return "portfolio_margin"
+        if normalized in {"standard", "manual", "manualaccount"}:
+            return "standard"
+        return value or "unknown"
 
     def user_fills(self, *, start_time: int = 0, end_time: int | None = None) -> list[dict[str, Any]]:
         """Read user fills, preferring the bounded-by-time endpoint when present."""
@@ -101,6 +129,8 @@ class HyperliquidAccountMonitor:
             "spot_usdc_total": 0.0,
             "spot_usdc_hold": 0.0,
             "spot_usdc_free": 0.0,
+            "spot_usdc_available_after_maintenance": 0.0,
+            "borrowed_usdc": 0.0,
         }
         for bal in state.get("balances", []) or []:
             coin = str(bal.get("coin"))
@@ -112,6 +142,16 @@ class HyperliquidAccountMonitor:
                 out["spot_usdc_total"] = total
                 out["spot_usdc_hold"] = hold
                 out["spot_usdc_free"] = max(0.0, total - hold)
+                out["borrowed_usdc"] = max(0.0, -total)
+        for row in state.get("tokenToAvailableAfterMaintenance", []) or []:
+            if not isinstance(row, (list, tuple)) or len(row) < 2:
+                continue
+            try:
+                token = int(row[0])
+            except (TypeError, ValueError):
+                continue
+            if token == 0:  # native USDC token
+                out["spot_usdc_available_after_maintenance"] = max(0.0, _f(row[1]))
         return out
 
     def perp_positions(self, user_state: dict[str, Any] | None = None, *, symbol: str = "BTC") -> dict[str, float]:
@@ -145,14 +185,75 @@ class HyperliquidAccountMonitor:
         perp_equity = _f(margin.get("accountValue"))
         return perp_equity + spot_balances.get("spot_usdc_free", 0.0)
 
-    def snapshot(self, *, symbol: str = "BTC", spot_token: str = "UBTC") -> AccountSnapshot:
+    @staticmethod
+    def _find_numeric(raw: Any, names: set[str]) -> float | None:
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if str(key) in names:
+                    parsed = _f(value, float("nan"))
+                    if parsed == parsed:
+                        return parsed
+            for value in raw.values():
+                found = HyperliquidAccountMonitor._find_numeric(value, names)
+                if found is not None:
+                    return found
+        elif isinstance(raw, (list, tuple)):
+            for value in raw:
+                found = HyperliquidAccountMonitor._find_numeric(value, names)
+                if found is not None:
+                    return found
+        return None
+
+    def _risk_fields(
+        self,
+        user_state: dict[str, Any],
+        spot_state: dict[str, Any],
+        spot: dict[str, float],
+    ) -> dict[str, Any]:
+        margin = user_state.get("crossMarginSummary") or user_state.get("marginSummary") or {}
+        cross_mm = _f(user_state.get("crossMaintenanceMarginUsed"))
+        available = spot.get("spot_usdc_total", 0.0)
+        unified_ratio = None if available <= 0 else cross_mm / available
+        pm_ratio = self._find_numeric(
+            (spot_state, user_state),
+            {"portfolioMarginRatio", "portfolio_margin_ratio", "portfolioMarginRatioAfterOrders"},
+        )
+        return {
+            "account_value_usd": _f(margin.get("accountValue")),
+            "total_margin_used_usd": _f(margin.get("totalMarginUsed")),
+            "total_notional_usd": _f(margin.get("totalNtlPos")),
+            "cross_maintenance_margin_used_usd": cross_mm,
+            "unified_account_ratio": unified_ratio,
+            "portfolio_margin_ratio": pm_ratio,
+            "withdrawable_usd": _f(user_state.get("withdrawable")),
+        }
+
+    def snapshot_many(
+        self,
+        *,
+        symbols: tuple[str, ...] = ("BTC",),
+        spot_token: str = "UBTC",
+    ) -> dict[str, AccountSnapshot]:
         user_state = self.user_state()
         spot_state = self.spot_state()
+        orders = self.open_orders()
         spot = self.spot_balances(spot_state, spot_token=spot_token)
-        perp = self.perp_positions(user_state, symbol=symbol)
-        return AccountSnapshot(
-            **spot,
-            **perp,
-            equity_usd=self.equity_usd(user_state, spot),
-            long_stops=self.open_sl_triggers(symbol),
-        )
+        risk = self._risk_fields(user_state, spot_state, spot)
+        mode = self.account_mode()
+        equity = self.equity_usd(user_state, spot)
+        out: dict[str, AccountSnapshot] = {}
+        for symbol in symbols:
+            perp = self.perp_positions(user_state, symbol=symbol)
+            out[symbol] = AccountSnapshot(
+                symbol=symbol,
+                **spot,
+                **perp,
+                **risk,
+                equity_usd=equity,
+                account_mode=mode,
+                long_stops=self.open_sl_triggers(symbol, orders),
+            )
+        return out
+
+    def snapshot(self, *, symbol: str = "BTC", spot_token: str = "UBTC") -> AccountSnapshot:
+        return self.snapshot_many(symbols=(symbol,), spot_token=spot_token)[symbol]

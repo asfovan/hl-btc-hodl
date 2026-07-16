@@ -1,4 +1,4 @@
-"""Fast runner for the independent HL overlay leg."""
+"""Fast runner for the same-account ETH overlay leg."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Iterator
 from bot.overlay_leg import run_once
 
 DEFAULT_OVERLAY_LOCK = "/tmp/hl-btc-hodl_overlay.lock"
+DEFAULT_ACCOUNT_LOCK = "/tmp/hl-btc-hodl_state_engine.lock"
 
 
 @contextmanager
@@ -36,7 +37,7 @@ def nonblocking_lock(path: str) -> Iterator[bool]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="hl-btc-hodl independent overlay watcher")
+    ap = argparse.ArgumentParser(description="hl-btc-hodl same-account ETH overlay watcher")
     ap.add_argument("--config", default="configs/config.yaml")
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--once", action="store_true", help="只轮询一次(默认)")
@@ -49,6 +50,11 @@ def main() -> int:
         default=os.environ.get("OVERLAY_WATCHER_LOCK", DEFAULT_OVERLAY_LOCK),
         help="overlay watcher 独立 flock 文件",
     )
+    ap.add_argument(
+        "--account-lock-file",
+        default=os.environ.get("OVERLAY_ACCOUNT_LOCK", DEFAULT_ACCOUNT_LOCK),
+        help="与 BTC 主引擎共享的账户变更 flock 文件",
+    )
     args = ap.parse_args()
 
     start = time.monotonic()
@@ -56,10 +62,16 @@ def main() -> int:
     while True:
         with nonblocking_lock(args.lock_file) as locked:
             if locked:
-                try:
-                    out = run_once(args.config, execute=args.execute)
-                except Exception as exc:  # noqa: BLE001
-                    out = f"overlay error {type(exc).__name__}: {exc}"
+                with nonblocking_lock(args.account_lock_file) as account_locked:
+                    if account_locked:
+                        try:
+                            # 真值读取、sizing 与下单全部发生在共享锁内，避免和 BTC
+                            # 主引擎同时消费同一 USDC/保证金池。
+                            out = run_once(args.config, execute=args.execute)
+                        except Exception as exc:  # noqa: BLE001
+                            out = f"overlay error {type(exc).__name__}: {exc}"
+                    else:
+                        out = "overlay skipped state=locked warnings=main account busy"
             else:
                 out = "overlay skipped state=locked warnings=overlay watcher locked"
         idle = "overlay ok" in out and "actions=" not in out and "warnings=" not in out

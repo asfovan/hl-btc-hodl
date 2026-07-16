@@ -247,11 +247,18 @@ def test_overlay_daily_section_reports_invariants(tmp_path) -> None:
         updated_ms=1,
     ))
     snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, equity_usd=120.0)
-    overlay_snap = AccountSnapshot(perp_long_qty=0.01, equity_usd=100.0)
+    overlay_snap = AccountSnapshot(
+        symbol="ETH",
+        perp_long_qty=0.01,
+        equity_usd=100.0,
+        spot_usdc_available_after_maintenance=1000.0,
+        account_mode="unified",
+        unified_account_ratio=0.01,
+    )
 
     r = reconcile(config, client=FakeClient(), account=FakeAccount(snap, _user_state(liq="80.0")),
                   overlay_account=FakeOverlayAccount(overlay_snap, orders=[
-                      {"coin": "BTC", "oid": 9, "cloid": "0x484f444c4f5673" + "0" * 18},
+                      {"coin": "ETH", "oid": 9, "cloid": "0x484f444c45544873" + "0" * 16},
                   ]),
                   signal=_signal(100.0))
     out = render_daily(r)
@@ -270,8 +277,12 @@ def test_overlay_daily_section_flags_flat_with_orders(tmp_path) -> None:
     snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, equity_usd=120.0)
 
     r = reconcile(config, client=FakeClient(), account=FakeAccount(snap, _user_state(liq="80.0")),
-                  overlay_account=FakeOverlayAccount(AccountSnapshot(equity_usd=100.0), orders=[
-                      {"coin": "BTC", "oid": 1, "cloid": "0x484f444c4f5665" + "0" * 18},
+                  overlay_account=FakeOverlayAccount(AccountSnapshot(
+                      symbol="ETH", equity_usd=100.0,
+                      spot_usdc_available_after_maintenance=1000.0,
+                      account_mode="unified", unified_account_ratio=0.01,
+                  ), orders=[
+                      {"coin": "ETH", "oid": 1, "cloid": "0x484f444c45544865" + "0" * 16},
                   ]),
                   signal=_signal(100.0))
 

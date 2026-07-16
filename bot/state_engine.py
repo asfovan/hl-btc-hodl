@@ -22,6 +22,7 @@ from bot.execution_plan import (
 )
 from bot.hl_order_router import execute_routes, route_intents
 from bot.market_data import MarketSignal, load_market_signal, load_market_signals
+from bot.main_heartbeat import MainEngineHeartbeat, MainEngineHeartbeatStore
 from bot import reporting
 from bot.state_store import BotState, NavSnapshotStore, StateStore
 from exchange.hl_account import AccountSnapshot, HyperliquidAccountMonitor
@@ -948,6 +949,41 @@ def run_once(
             )
         except Exception as exc:  # noqa: BLE001 - cashflow telemetry must not block trading
             warnings.append(f"cashflow sync failed (ignored): {exc}")
+
+    if live:
+        heartbeat_path = execution.get("main_heartbeat_path") or str(
+            Path(store_path).parent / "main_engine_heartbeat.json"
+        )
+        try:
+            heartbeat_store = MainEngineHeartbeatStore(heartbeat_path)
+            if gap_frozen:
+                # GAP 不是成功 tick：立即冻结 Overlay 新风险，但不得把成功时间续租。
+                try:
+                    previous = heartbeat_store.load()
+                except FileNotFoundError:
+                    previous = None
+                if previous is not None:
+                    heartbeat_store.save(
+                        replace(
+                            previous,
+                            fsm_state=state.strategy.state,
+                            bar_open_ms=signal.bar_open_ms,
+                            new_risk_allowed=False,
+                            account_mode=str(getattr(snapshot, "account_mode", "") or ""),
+                        )
+                    )
+            else:
+                heartbeat_store.save(
+                    MainEngineHeartbeat(
+                        successful_at_ms=now_ms,
+                        fsm_state=state.strategy.state,
+                        bar_open_ms=signal.bar_open_ms,
+                        new_risk_allowed=True,
+                        account_mode=str(getattr(snapshot, "account_mode", "") or ""),
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - heartbeat failure must stop Overlay, not base
+            warnings.append(f"main heartbeat write failed (overlay will freeze): {exc}")
 
     return reporting.render({
         "mode": mode,

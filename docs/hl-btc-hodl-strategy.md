@@ -194,7 +194,19 @@ BTC 底仓的 USD 名义换算，不能把 BTC 数量直接当成 ETH 数量。
 `HEDGED + ETH LONG` 不是全组合 delta-neutral。后续组合回测必须使用 BTC 与 ETH 的真实相关性、beta、
 funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标记为整个账户已对冲。
 
-### 2.5 仍待开发与实盘裁决的问题
+### 2.5 已开发边界与仍待实盘裁决的问题
+
+同账户 ETH cross 执行代码已完成，但仍保持生产关闭。已落地的工程边界包括：
+
+- ETH sizing 使用 `0.10 × UBTC数量 × BTC市价` 的 USD 名义，再除以 ETH entry 价；
+- 主账户 BTC/ETH 一次逻辑 snapshot，禁止独立子账户、独立凭据和 isolated；
+- 专用 main heartbeat 只由成功 live tick 续租，GAP 立即置 `new_risk_allowed=false` 且不刷新成功时间；
+- 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、账户模式/ratio/USDC 储备通过时才允许 FLAT entry；
+- heartbeat/HEDGED/储备门失效时撤 FLAT entry；已有 ETH LONG 只维护 reduce-only TP/SL；
+- ETH watcher 与 BTC 主引擎共用账户变更锁；未知/人工 ETH 订单和 ETH SHORT 均 fail-closed；
+- production lock 继续强制 `overlay.enable=false`，两个绝对 USD cap 继续为 0。
+
+仍待实盘裁决：
 
 - unified 实盘 snapshot 与 PM 官方公式代理的差异，以及实际可用 USDC 对首笔名义的限制；
 - 历史 utilization 不可得时，稳定币 borrow 利率高于最低 5% APY 的敏感性；
@@ -279,5 +291,12 @@ BTC LTV=`0.5`、清算阈值=`0.75`、BTC/ETH 首档 MMR=`1.25%/2.0%`、maintena
 - 先 report-only 读取同一主账户 BTC/ETH/USDC 与 PM/unified 状态；
 - 根据实盘 snapshot 和用户补充 USDC 后，再单独确认首轮绝对 USD 上限；
 - 在真实 entry、TP1/TP2/TP3、SL、暂停恢复全部验收前，不得称为生产赢家或扩大仓位。
+
+截至 2026-07-16，代码与单元/集成测试阶段已完成：全仓 `146 passed`，并覆盖 BTC/ETH 同账户 snapshot、
+BTC 市值 sizing、cross leverage、专用 heartbeat、HEDGED 禁入、GAP 不续租、Unified/PM ratio、USDC 储备、
+人工订单冻结、共享账户锁、partial TP 与 SL new-first。该结果只证明工程 gate 已实现，不等于实盘状态机已验收。
+
+下一 gate 仍是：部署关闭态代码 → 真实账户 report-only/日报对拍 → 用户确认绝对 USD cap → 小额自然 entry
+及 TP/SL/reset 全生命周期验收。未经过用户再次确认，不得打开 Overlay watcher 的实盘 `--execute`。
 
 第 4 章及以后继续按后续实盘证据与 PM 迁移结果补充，不提前填写长期收益承诺。

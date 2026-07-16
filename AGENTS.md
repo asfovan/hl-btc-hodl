@@ -9,7 +9,10 @@
 - `NAKED_LONG`：只持 UBTC 现货；BTC 永续 LONG=0、SHORT=0。
 - `HEDGED`：保留 UBTC 现货，并持有与现货等额的 BTC 永续 SHORT；LONG=0。
 - 现货永不因状态切换卖出；平空后的可用正 USDC 在保留保证金后买入 UBTC。
-- 禁止生产启用 `unhedge_2x`、`reconcile_overlay`、`naked_stop_intrabar`、split watcher 或独立 Overlay。
+- 禁止生产启用 `unhedge_2x`、`reconcile_overlay`、`naked_stop_intrabar`、split watcher 或 ETH Overlay。
+- ETH Overlay 研究代码只能使用当前主账户、`ETH` perp、cross margin 与主账户凭据；禁止恢复旧的
+  独立子账户/独立 env/BTC Overlay 路径。未完成 report-only、绝对 USD cap review 和小额全生命周期验收前，
+  `overlay.enable=false` 且两个 notional cap 必须保持 0。
 - 信号计算使用 UTC 1D 日线；UI、Telegram 和人工阅读时间显示使用 HKT/UTC+8。不得把显示时区反向写入信号日界。
 - 锁定参数：`base=15m`、`EMA=UTC 1d/21`、`TP=4%`、`SL=3%`、`naked_stop=5%`。
 - committed mainnet 配置必须保留 `execution.production_lock: true`；该锁会拒绝以上任何漂移。
@@ -34,7 +37,9 @@
 - no_agent 只读日报任务：`a797c93f27ad`。
 - 主引擎推荐 cron：`1,16,31,46 * * * *`，命令必须包含主引擎的 `--execute` 第二闸。
 - split watcher 即使被误启动，也必须同时满足 `variant=unhedge_2x` 和 CLI `--execute` 才可能执行；P0 配置会先阻断。
-- 独立 Overlay 在 production lock 下不可启用；历史代码只保留研究兼容，live 还必须通过主引擎 heartbeat。
+- ETH Overlay watcher 在 production lock 下不可启用；研究代码即使运行也必须通过专用主引擎 heartbeat、
+  `NAKED_LONG` 状态门、同账户保证金门，并与主引擎共用账户变更锁。heartbeat 失效时 FLAT 撤 entry，
+  已有 LONG 只维护 reduce-only TP/SL。
 
 部署或恢复前必须核对真实账户：UBTC 现货存在、BTC LONG=0；NAKED_LONG 时 SHORT=0，HEDGED 时 SHORT≈UBTC；BTC 挂单符合当前状态。不能只看本地 JSON 或 Dashboard。
 
@@ -74,4 +79,4 @@
 bash -n scripts/*.sh
 ```
 
-部署后先 report-only/日报验收，再只恢复主引擎；split watcher 和独立 Overlay 不随主引擎恢复。
+部署后先 report-only/日报验收，再只恢复主引擎；split watcher 和 ETH Overlay watcher 不随主引擎恢复。

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Historical/research-only independent overlay watcher. Production config keeps
-# it disabled; live mode also requires a recent main-engine FSM heartbeat.
+# Research-only same-main-account ETH cross Overlay watcher. Production config
+# keeps it disabled; live entry also requires a recent dedicated main heartbeat.
 # Intended for a per-minute songshu
 # no_agent cron; the inner loop polls every few seconds and exits before the
 # next cron fire.
 #
-# Two-level locking (mirrors run_split_watcher.sh): this wrapper takes its OWN
-# anti-overlap lock; the Python loop takes a DIFFERENT lock (OVERLAY_WATCHER_LOCK,
-# default /tmp/hl-btc-hodl_overlay.lock). They MUST be different files — flock is
-# per open file description, so sharing one file would make the inner acquisition
-# fail on every poll while this wrapper holds it (watcher would never act).
+# Three locks: wrapper anti-overlap, Python watcher anti-overlap, and the shared
+# BTC-main/ETH-Overlay account lock (default state_engine lock). The two watcher
+# locks must differ from each other; the shared account lock intentionally matches
+# scripts/run_state_engine.sh so BTC and ETH never mutate the shared margin pool
+# concurrently.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . .venv/bin/activate

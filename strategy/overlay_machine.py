@@ -1,15 +1,16 @@
-"""额外 HL BTC 永续逢跌做多 overlay 腿 —— 纯函数状态迁移(无 IO)。
+"""额外 HL ETH 永续逢跌做多 Overlay 腿 —— 纯函数状态迁移（无 IO）。
 
 与 base 状态机(strategy/state_machine.py)正交:overlay 腿是「维护 resting maker 单 + 每 tick 对账
 真实 fill」的独立子系统(编排在 bot/overlay_leg.py)。本模块只做**状态数学**、不含 USD PnL(PnL 在
 bot/overlay_leg.py 的 realized_usd 字段),这样纯函数可被 binance-backtest 对拍复用。
 
-机制(锁定,见 btc-hodl/docs/btc_hodl_hedge_strategy.md §8):
+机制（首轮灰度候选，见本仓主文档 §3）：
   - FLAT:维护高水位锚点 anchor;价格跌破 `anchor×(1−drop)` 开多。
   - LONG:TP1/TP2/TP3 = 入场价上方 `1R/1.5R/2R`(R=drop),分批 50/25/25;
     SL = `入场×(1−sl)` 平全部(SL 优先于 TP);平仓后锚点重置、再跌一个 drop 重开。
 
-HL 注:contracts_* 字段在本仓语境表示 BTC size,由 HL szDecimals 粒度约束。
+HL 注：历史字段名 ``contracts_*`` 保留作状态文件兼容，实际表示 ETH perp 数量，由 ETH
+``szDecimals`` 粒度约束。
 """
 
 from __future__ import annotations
@@ -28,12 +29,18 @@ class OverlayState(str, Enum):
 @dataclass(frozen=True)
 class OverlayParams:
     drop_trigger: float                                  # 回撤触发(0.10)
-    mult: float                                          # 仓位 = mult × 共用BTC余额 × 入场价
+    mult: float                                          # ETH 名义 = mult × UBTC数量 × BTC价格
     sl: float                                            # 止损(0.05)
     tp_ladder: Tuple[float, ...] = (1.0, 1.5, 2.0)       # TP 价位 = 入场×(1+drop×m)
     tp_splits: Tuple[float, ...] = (0.5, 0.25, 0.25)     # 分批 50/25/25
 
     def __post_init__(self) -> None:
+        if not 0.0 < self.drop_trigger < 1.0:
+            raise ValueError(f"drop_trigger 须在 (0,1),当前 {self.drop_trigger}")
+        if self.mult <= 0.0:
+            raise ValueError(f"mult 须 > 0,当前 {self.mult}")
+        if not 0.0 <= self.sl < 1.0:
+            raise ValueError(f"sl 须在 [0,1),当前 {self.sl}")
         if len(self.tp_ladder) != len(self.tp_splits):
             raise ValueError("tp_ladder 与 tp_splits 长度须一致")
         if abs(sum(self.tp_splits) - 1.0) > 1e-9:
@@ -42,7 +49,7 @@ class OverlayParams:
 
 @dataclass
 class OverlayLeg:
-    """overlay 腿本地状态(持久化元数据;真值源=OKX)。单持仓,但 LONG 时有 3 TP + 1 SL 挂单。"""
+    """ETH Overlay 本地路径状态；真值源为 HL 主账户 ETH 仓位与订单。"""
     state: OverlayState = OverlayState.FLAT
     anchor: float = 0.0                # 高水位锚点(FLAT 时随价上移)
     entry_px: float = 0.0
@@ -66,9 +73,9 @@ def desired_sl_px(entry_px: float, sl: float) -> float:
     return entry_px * (1.0 - sl)
 
 
-def entry_notional(mult: float, shared_btc: float, entry_px: float) -> float:
-    """sizing:mult × 当时共用 BTC 余额 × 入场价(USD 名义)。"""
-    return mult * shared_btc * entry_px
+def entry_notional(mult: float, shared_btc: float, btc_price: float) -> float:
+    """ETH Overlay USD 名义 = ``mult × UBTC 数量 × BTC 市价``。"""
+    return mult * shared_btc * btc_price
 
 
 def tp_leg_contracts(contracts_open: float, tp_splits: Tuple[float, ...],
@@ -97,8 +104,8 @@ def on_anchor_update(leg: OverlayLeg, price: float) -> None:
         leg.anchor = price
 
 
-# 注:realized/fee/funding 的 BTC 记账在 bot/coin_accounting.CoinLedger(单一真值源),
-# 本模块状态迁移只管 position(state/anchor/entry/notional/contracts/tp_done),不碰 realized_btc。
+# 本模块只管 position(state/anchor/entry/notional/contracts/tp_done)；USD PnL、fee、funding
+# 由编排/回测层记录，不以本地状态替代交易所真值。
 def on_entry_fill(leg: OverlayLeg, entry_px: float, notional_usd: float, contracts: float) -> None:
     """入场 maker 买单成交:进 LONG。"""
     leg.state = OverlayState.LONG

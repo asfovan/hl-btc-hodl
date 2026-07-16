@@ -1,10 +1,10 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**用户已批准按本文顺序推进；首轮组合回测与扫参已完成，尚未改变当前生产基线**。
+> 状态：**用户已批准按本文顺序推进；首轮组合回测、代码改造与本地测试已完成，尚未改变当前生产基线**。
 >
 > 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
 > `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：小资金 `base` 灰度、ETH Overlay 未启用、
-> BTC split watcher paused。回测结论已同步到主文档第 3 章；代码、配置、P0 与生产调度仍须按本文 gate 逐步修改。
+> BTC split watcher paused。回测结论与代码完成状态已同步到主文档第 3 章；生产调度仍须按本文 gate 逐步推进。
 >
 > 提案日期：2026-07-16 HKT。
 
@@ -719,4 +719,5 @@ PM 资格满足后单独执行，见 §17；不能与 ETH Overlay 首次实弹�
 
 ---
 
-本文 review 通过前，不修改当前生产配置、不创建 ETH 订单、不恢复 split watcher、不创建 ETH watcher cron。
+当前已完成关闭态代码与 P0 配置改造；后续仍不得在未完成 report-only、绝对 USD cap review 和用户再次确认前
+创建 ETH 订单、恢复 split watcher 或启用 ETH watcher 的实盘 `--execute`。

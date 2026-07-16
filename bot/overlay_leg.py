@@ -3,17 +3,14 @@ from __future__ import annotations
 import argparse
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from bot.config import load_config
+from bot.main_heartbeat import MainEngineHeartbeat, MainEngineHeartbeatStore
 from bot.market_data import load_market_signal
-from bot.overlay_state import OverlayBotState, OverlayNavStore, OverlayOrderAnchors, OverlayStateStore
+from bot.overlay_state import OverlayBotState, OverlayNavStore, OverlayStateStore
 from bot.state_engine import ROOT, _build_runtime, _f
-from bot.state_store import StateStore
-from exchange.hl_account import HyperliquidAccountMonitor
-from exchange.hl_client import HyperliquidHodlClient
 from strategy.overlay_machine import (
     OverlayLeg,
     OverlayParams,
@@ -30,7 +27,8 @@ from strategy.overlay_machine import (
     tp_leg_contracts,
 )
 
-_HODLOV_HEX = "484f444c4f56"
+_HODLETH_HEX = "484f444c455448"
+_LEGACY_HODLOV_HEX = "484f444c4f56"
 _SLOTS = {"e": "65", "t0": "30", "t1": "31", "t2": "32", "s": "73"}
 _FILLED_STATUS = ("filled", "triggered")
 _CANCELED_STATUS = ("canceled", "cancelled", "rejected", "not found")
@@ -43,6 +41,34 @@ class OverlayResult:
     warnings: tuple[str, ...] = ()
     state: str = ""
     intent: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class EntryGate:
+    allowed: bool
+    account_mode: str
+    available_after_maintenance_usd: float
+    btc_short_reserve_usd: float
+    nav_reserve_usd: float
+    operational_buffer_usd: float
+    eth_initial_margin_usd: float
+    total_required_usd: float
+    account_ratio: float | None
+    reasons: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "account_mode": self.account_mode,
+            "available_after_maintenance_usd": round(self.available_after_maintenance_usd, 8),
+            "btc_short_reserve_usd": round(self.btc_short_reserve_usd, 8),
+            "nav_reserve_usd": round(self.nav_reserve_usd, 8),
+            "operational_buffer_usd": round(self.operational_buffer_usd, 8),
+            "eth_initial_margin_usd": round(self.eth_initial_margin_usd, 8),
+            "total_required_usd": round(self.total_required_usd, 8),
+            "account_ratio": self.account_ratio,
+            "reasons": list(self.reasons),
+        }
 
 
 def _overlay_cfg(config: dict[str, Any]) -> dict[str, Any]:
@@ -61,19 +87,23 @@ def _params(cfg: dict[str, Any]) -> OverlayParams:
 
 def _slot_from_cloid(cloid: str) -> str:
     raw = str(cloid or "").lower()
-    if not raw.startswith("0x" + _HODLOV_HEX) or len(raw) != 34:
+    if len(raw) != 34:
         return ""
-    slot = raw[14:16]
-    for name, value in _SLOTS.items():
-        if slot == value:
-            return name
+    for prefix in (_HODLETH_HEX, _LEGACY_HODLOV_HEX):
+        marker = "0x" + prefix
+        if not raw.startswith(marker):
+            continue
+        slot = raw[len(marker):len(marker) + 2]
+        for name, value in _SLOTS.items():
+            if slot == value:
+                return name
     return ""
 
 
 def _cloid(slot: str, now_ms: int) -> str:
     slot_hex = _SLOTS[slot]
-    tail = int(now_ms & ((1 << 72) - 1)).to_bytes(9, "big").hex()
-    return "0x" + _HODLOV_HEX + slot_hex + tail
+    tail = int(now_ms & ((1 << 64) - 1)).to_bytes(8, "big").hex()
+    return "0x" + _HODLETH_HEX + slot_hex + tail
 
 
 def _oid(row: dict[str, Any]) -> int | None:
@@ -129,15 +159,11 @@ def _orders_for_slot(rows: Iterable[dict[str, Any]], slot: str, symbol: str) -> 
 
 
 def _overlay_sl_orders(rows: Iterable[dict[str, Any]], symbol: str) -> list[dict[str, Any]]:
-    return [row for row in rows if _is_sl(row, symbol) and (_slot_from_cloid(_cl(row)) == "s" or _cl(row) == "")]
+    return [row for row in rows if _is_sl(row, symbol) and _slot_from_cloid(_cl(row)) == "s"]
 
 
 def _min_notional(config: dict[str, Any]) -> float:
     return _f((config.get("risk") or {}).get("min_notional_usd"), 10.0)
-
-
-def _max_order_btc(config: dict[str, Any]) -> float:
-    return _f((config.get("execution") or {}).get("max_order_btc"), 0.0)
 
 
 def _size_step(client: Any, symbol: str) -> float:
@@ -164,36 +190,35 @@ def _entry_rest_px(want_px: float, last_price: float, tick: float = 1.0) -> tupl
     return want_px, False
 
 
-def _ensure_state(store: OverlayStateStore, last_price: float, now_ms: int) -> OverlayBotState:
-    state = store.load()
-    if state is None:
-        state = OverlayBotState.fresh(last_price, now_ms=now_ms)
-    return state
-
-
-def _main_heartbeat_warning(config: dict[str, Any], now_ms: int) -> str | None:
-    """Require a recent main-engine state write before an independent overlay acts."""
+def _main_entry_gate(config: dict[str, Any], now_ms: int) -> tuple[MainEngineHeartbeat | None, tuple[str, ...]]:
+    """Read the dedicated main-engine heartbeat used only for future ETH risk."""
     overlay_cfg = _overlay_cfg(config)
-    if not overlay_cfg.get("require_main_heartbeat", True):
-        return None
+    if not overlay_cfg.get("require_main_engine", True):
+        return None, ()
     execution = config.get("execution", {}) or {}
-    state_path = Path(execution.get("state_path") or (ROOT / "data" / "fsm_state.json"))
-    if not state_path.exists():
-        return f"main engine heartbeat missing:{state_path}"
+    heartbeat_path = Path(
+        execution.get("main_heartbeat_path") or (ROOT / "data" / "main_engine_heartbeat.json")
+    )
     try:
-        updated_at = StateStore(state_path).load().updated_at
-        dt = datetime.fromisoformat(updated_at)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        age_seconds = now_ms / 1000.0 - dt.timestamp()
-    except Exception as exc:  # noqa: BLE001 - malformed heartbeat must freeze overlay
-        return f"main engine heartbeat unreadable:{type(exc).__name__}: {exc}"
-    max_age = max(60.0, _f(overlay_cfg.get("main_heartbeat_max_age_minutes"), 45.0) * 60.0)
+        heartbeat = MainEngineHeartbeatStore(heartbeat_path).load()
+    except FileNotFoundError:
+        return None, (f"main engine heartbeat missing:{heartbeat_path}",)
+    except Exception as exc:  # noqa: BLE001 - malformed heartbeat must freeze future entry
+        return None, (f"main engine heartbeat unreadable:{type(exc).__name__}: {exc}",)
+
+    reasons: list[str] = []
+    age_seconds = (now_ms - heartbeat.successful_at_ms) / 1000.0
+    max_age = max(60.0, _f(overlay_cfg.get("main_engine_max_age_seconds"), 1200.0))
     if age_seconds < -300.0:
-        return f"main engine heartbeat is in the future:{age_seconds:.0f}s"
+        reasons.append(f"main engine heartbeat is in the future:{age_seconds:.0f}s")
     if age_seconds > max_age:
-        return f"main engine heartbeat stale:{age_seconds:.0f}s>{max_age:.0f}s"
-    return None
+        reasons.append(f"main engine heartbeat stale:{age_seconds:.0f}s>{max_age:.0f}s")
+    if not heartbeat.new_risk_allowed:
+        reasons.append("main engine forbids new risk")
+    allow_hedged = bool(overlay_cfg.get("allow_entry_when_hedged", False))
+    if heartbeat.fsm_state != "NAKED_LONG" and not allow_hedged:
+        reasons.append(f"main FSM {heartbeat.fsm_state} forbids ETH entry")
+    return heartbeat, tuple(reasons)
 
 
 def _save(store: OverlayStateStore, state: OverlayBotState, now_ms: int) -> None:
@@ -357,23 +382,104 @@ def _reconcile_fills(account: Any, client: Any, symbol: str, state: OverlayBotSt
 
 
 def _desired_entry_size(config: dict[str, Any], overlay_cfg: dict[str, Any], snapshot: Any,
-                        shared_btc: float, price: float, client: Any, symbol: str,
-                        warnings: list[str]) -> tuple[float, float]:
+                        shared_btc: float, btc_price: float, eth_price: float,
+                        client: Any, symbol: str,
+                        warnings: list[str]) -> tuple[float, float, float]:
     params = _params(overlay_cfg)
-    want_notional = entry_notional(params.mult, shared_btc, price)
-    leverage = _f(overlay_cfg.get("leverage"), _f((config.get("execution") or {}).get("leverage"), 5.0))
-    cap = max(0.0, float(getattr(snapshot, "equity_usd", 0.0) or 0.0) * leverage * 0.9)
-    if cap > 0 and want_notional > cap:
-        warnings.append(f"overlay margin cap clipped notional {want_notional:.2f}->{cap:.2f}")
+    target_notional = entry_notional(params.mult, shared_btc, btc_price)
+    want_notional = target_notional
+    order_cap = max(0.0, _f(overlay_cfg.get("max_order_notional_usd"), 0.0))
+    position_cap = max(0.0, _f(overlay_cfg.get("max_position_notional_usd"), 0.0))
+    current_notional = max(
+        0.0,
+        float(getattr(snapshot, "perp_long_qty", 0.0) or 0.0) * eth_price,
+    )
+    position_room = max(0.0, position_cap - current_notional) if position_cap > 0 else 0.0
+    caps = [cap for cap in (order_cap, position_room) if cap > 0]
+    cap = min(caps) if len(caps) == 2 else 0.0
+    if cap <= 0:
+        want_notional = 0.0
+    elif want_notional > cap:
+        warnings.append(f"overlay USD cap clipped notional {want_notional:.2f}->{cap:.2f}")
         want_notional = cap
-    size = want_notional / price if price > 0 else 0.0
-    max_btc = _max_order_btc(config)
-    if max_btc > 0 and size > max_btc:
-        warnings.append(f"overlay max_order_btc clipped size {size:.8f}->{max_btc:.8f}")
-        size = max_btc
-        want_notional = size * price
+    size = want_notional / eth_price if eth_price > 0 else 0.0
     step = _size_step(client, symbol)
-    return _round_size_down(size, step), want_notional
+    rounded = _round_size_down(size, step)
+    return rounded, rounded * eth_price, target_notional
+
+
+def _entry_risk_gate(
+    config: dict[str, Any],
+    overlay_cfg: dict[str, Any],
+    btc_snapshot: Any,
+    eth_snapshot: Any,
+    *,
+    btc_price: float,
+    order_notional: float,
+    heartbeat: MainEngineHeartbeat | None,
+) -> EntryGate:
+    execution = config.get("execution") or {}
+    expected_mode = str(execution.get("expected_account_mode") or "unified")
+    account_mode = str(getattr(btc_snapshot, "account_mode", "") or "unknown")
+    eth_account_mode = str(getattr(eth_snapshot, "account_mode", "") or "unknown")
+    reasons: list[str] = []
+    if account_mode != expected_mode:
+        reasons.append(f"account mode mismatch:{account_mode}!={expected_mode}")
+    if eth_account_mode != account_mode:
+        reasons.append(f"BTC/ETH snapshot mode mismatch:{account_mode}!={eth_account_mode}")
+    if heartbeat is not None and heartbeat.account_mode and heartbeat.account_mode != account_mode:
+        reasons.append(f"heartbeat account mode mismatch:{heartbeat.account_mode}!={account_mode}")
+
+    available = float(
+        getattr(btc_snapshot, "spot_usdc_available_after_maintenance", 0.0) or 0.0
+    )
+    spot_btc = max(0.0, float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0))
+    btc_inventory_usd = spot_btc * max(0.0, btc_price)
+    btc_leverage = max(1.0, _f(execution.get("leverage"), 10.0))
+    eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
+    nav_usd = max(
+        0.0,
+        float(getattr(btc_snapshot, "equity_usd", 0.0) or 0.0) + btc_inventory_usd,
+    )
+    btc_short_reserve = btc_inventory_usd / btc_leverage
+    nav_reserve = max(0.0, _f(overlay_cfg.get("min_base_reserve_ratio"), 0.20)) * nav_usd
+    operational_buffer = max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
+    eth_initial_margin = max(0.0, order_notional) / eth_leverage
+    total_required = btc_short_reserve + nav_reserve + operational_buffer + eth_initial_margin
+
+    if available <= 0.0:
+        reasons.append("USDC available-after-maintenance unavailable")
+    elif available + 1e-9 < total_required:
+        reasons.append(f"USDC reserve shortfall:{total_required - available:.2f}")
+    if order_notional <= 0.0:
+        reasons.append("ETH notional cap is closed")
+
+    ratio: float | None
+    if expected_mode == "portfolio_margin":
+        ratio = getattr(btc_snapshot, "portfolio_margin_ratio", None)
+        if ratio is None:
+            reasons.append("portfolio margin ratio unavailable")
+        elif float(ratio) > _f(overlay_cfg.get("max_portfolio_margin_ratio_for_entry"), 0.70):
+            reasons.append(f"portfolio margin ratio too high:{float(ratio):.4f}")
+    else:
+        ratio = getattr(btc_snapshot, "unified_account_ratio", None)
+        if ratio is None:
+            reasons.append("unified account ratio unavailable")
+        elif float(ratio) > _f(overlay_cfg.get("max_unified_account_ratio_for_entry"), 0.70):
+            reasons.append(f"unified account ratio too high:{float(ratio):.4f}")
+
+    return EntryGate(
+        allowed=not reasons,
+        account_mode=account_mode,
+        available_after_maintenance_usd=available,
+        btc_short_reserve_usd=btc_short_reserve,
+        nav_reserve_usd=nav_reserve,
+        operational_buffer_usd=operational_buffer,
+        eth_initial_margin_usd=eth_initial_margin,
+        total_required_usd=total_required,
+        account_ratio=None if ratio is None else float(ratio),
+        reasons=tuple(reasons),
+    )
 
 
 def _cancel_flat_stale_sl(client: Any, symbol: str, state: OverlayBotState, open_orders: list[dict[str, Any]],
@@ -396,13 +502,13 @@ def _cancel_flat_stale_sl(client: Any, symbol: str, state: OverlayBotState, open
 
 def _maintain_entry(config: dict[str, Any], overlay_cfg: dict[str, Any], client: Any, symbol: str,
                     state: OverlayBotState, snapshot: Any, open_orders: list[dict[str, Any]],
-                    shared_btc: float, last_price: float, now_ms: int,
+                    shared_btc: float, btc_price: float, last_price: float, now_ms: int,
                     warnings: list[str], actions: list[str], *, live: bool) -> None:
     params = _params(overlay_cfg)
     want_px = desired_entry_px(state.leg.anchor, params.drop_trigger)
     order_px, gapped = _entry_rest_px(want_px, last_price)
-    want_size, want_notional = _desired_entry_size(
-        config, overlay_cfg, snapshot, shared_btc, order_px, client, symbol, warnings,
+    want_size, want_notional, _target_notional = _desired_entry_size(
+        config, overlay_cfg, snapshot, shared_btc, btc_price, order_px, client, symbol, warnings,
     )
     min_notional = _min_notional(config)
     if want_size <= 0 or want_size * order_px < min_notional:
@@ -431,6 +537,12 @@ def _maintain_entry(config: dict[str, Any], overlay_cfg: dict[str, Any], client:
     old_oid = state.orders.entry_oid
     cloid = _cloid("e", now_ms)
     try:
+        if hasattr(client, "update_leverage"):
+            client.update_leverage(
+                symbol,
+                int(_f(overlay_cfg.get("leverage"), 5.0)),
+                True,
+            )
         new_oid, new_cloid = _place_limit(client, symbol, True, want_size, order_px, reduce_only=False, cloid=cloid)
         actions.append(f"entry_place:{want_size:.8f}")
     except Exception as exc:
@@ -532,107 +644,246 @@ def _maintain_tp_sl(config: dict[str, Any], overlay_cfg: dict[str, Any], client:
             warnings.append(f"new SL {new_oid} anchored; old SL {old_oid} remains for next sweep")
 
 
-def overlay_intent(config: dict[str, Any], state: OverlayBotState, shared_btc: float,
-                   last_price: float, client: Any) -> dict[str, Any]:
+def _unknown_symbol_orders(rows: Iterable[dict[str, Any]], symbol: str) -> list[dict[str, Any]]:
+    return [
+        row for row in rows
+        if str(row.get("coin") or "") == symbol and not _slot_from_cloid(_cl(row))
+    ]
+
+
+def _cancel_entry_orders(client: Any, symbol: str, state: OverlayBotState,
+                         open_orders: list[dict[str, Any]], warnings: list[str],
+                         actions: list[str]) -> None:
+    seen: set[int] = set()
+    failed = False
+    for row in _orders_for_slot(open_orders, "e", symbol):
+        oid = _oid(row)
+        if oid is None or oid in seen:
+            continue
+        seen.add(oid)
+        failed = not _cancel(client, symbol, oid, warnings, actions) or failed
+    if state.orders.entry_oid is not None and state.orders.entry_oid not in seen:
+        # Fresh exchange truth says the anchored order is no longer open. Do not
+        # issue a blind cancel that can loop forever on an already-terminal oid.
+        _set_entry(state, None, None)
+    if not failed:
+        _set_entry(state, None, None)
+
+
+def _snapshots(account: Any, *, btc_symbol: str, eth_symbol: str) -> tuple[Any, Any]:
+    if hasattr(account, "snapshot_many"):
+        rows = account.snapshot_many(symbols=(btc_symbol, eth_symbol), spot_token="UBTC")
+        return rows[btc_symbol], rows[eth_symbol]
+    return (
+        account.snapshot(symbol=btc_symbol, spot_token="UBTC"),
+        account.snapshot(symbol=eth_symbol, spot_token="UBTC"),
+    )
+
+
+def overlay_intent(config: dict[str, Any], state: OverlayBotState, btc_snapshot: Any,
+                   eth_snapshot: Any, *, btc_price: float, eth_price: float,
+                   client: Any, heartbeat: MainEngineHeartbeat | None,
+                   heartbeat_reasons: tuple[str, ...]) -> dict[str, Any]:
     overlay_cfg = _overlay_cfg(config)
     params = _params(overlay_cfg)
-    symbol = (config.get("execution") or {}).get("perp_symbol", "BTC")
+    symbol = str(overlay_cfg.get("symbol") or "ETH")
     if is_flat(state.leg):
         epx = desired_entry_px(state.leg.anchor, params.drop_trigger)
-        size, notional = _desired_entry_size(config, overlay_cfg, type("Snap", (), {"equity_usd": 0.0})(),
-                                             shared_btc, epx, client, symbol, [])
-        return {"state": "FLAT", "entry": {"px": epx, "sz": size, "notional_usd": notional}}
+        local_warnings: list[str] = []
+        size, notional, target = _desired_entry_size(
+            config,
+            overlay_cfg,
+            eth_snapshot,
+            float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0),
+            btc_price,
+            epx,
+            client,
+            symbol,
+            local_warnings,
+        )
+        risk = _entry_risk_gate(
+            config,
+            overlay_cfg,
+            btc_snapshot,
+            eth_snapshot,
+            btc_price=btc_price,
+            order_notional=notional,
+            heartbeat=heartbeat,
+        )
+        return {
+            "state": "FLAT",
+            "symbol": symbol,
+            "btc_inventory_usd": float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0) * btc_price,
+            "entry": {
+                "px": epx,
+                "sz": size,
+                "target_notional_usd": target,
+                "notional_usd": notional,
+            },
+            "entry_allowed": not heartbeat_reasons and risk.allowed,
+            "heartbeat_reasons": list(heartbeat_reasons),
+            "risk": risk.as_dict(),
+            "warnings": local_warnings,
+        }
     return {
         "state": "LONG",
+        "symbol": symbol,
         "tp_pxs": desired_tp_pxs(state.leg.entry_px, params.drop_trigger, params.tp_ladder),
         "sl_px": desired_sl_px(state.leg.entry_px, params.sl),
         "remaining": state.leg.contracts_remaining,
+        "protect_only": bool(heartbeat_reasons),
+        "heartbeat_reasons": list(heartbeat_reasons),
     }
 
 
-def maintain_overlay(config: dict[str, Any], client: Any, overlay_account: Any, main_account: Any,
-                     store: OverlayStateStore, *, last_price: float, now_ms: int,
+def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
+                     store: OverlayStateStore, *, eth_price: float, btc_price: float, now_ms: int,
                      live: bool) -> OverlayResult:
     overlay_cfg = _overlay_cfg(config)
     if not overlay_cfg.get("enable", False):
         return OverlayResult(status="skipped", warnings=("overlay disabled",))
-    if live:
-        heartbeat_warning = _main_heartbeat_warning(config, now_ms)
-        if heartbeat_warning is not None:
-            return OverlayResult(status="frozen", warnings=(heartbeat_warning,))
-    symbol = (config.get("execution") or {}).get("perp_symbol", "BTC")
+    execution = config.get("execution") or {}
+    symbol = str(overlay_cfg.get("symbol") or "ETH")
+    btc_symbol = str((config.get("strategy") or {}).get("symbol") or execution.get("perp_symbol") or "BTC")
     params = _params(overlay_cfg)
     maker_fee = _f(overlay_cfg.get("maker_fee"), 0.0002)
     taker_fee = _f(overlay_cfg.get("taker_fee"), 0.0005)
     sl_slip = _f(overlay_cfg.get("sl_slip"), 0.0005)
     actions: list[str] = []
     warnings: list[str] = []
-    state = _ensure_state(store, last_price, now_ms)
+    loaded_state = store.load()
+    state = loaded_state or OverlayBotState.fresh(eth_price, now_ms=now_ms)
+    heartbeat, heartbeat_reasons = _main_entry_gate(config, now_ms)
+    warnings.extend(heartbeat_reasons)
 
     try:
-        overlay_snapshot = overlay_account.snapshot(symbol=symbol, spot_token="UBTC")
-        open_orders = list(overlay_account.open_orders())
-        main_snapshot = main_account.snapshot(symbol=symbol, spot_token="UBTC")
+        btc_snapshot, overlay_snapshot = _snapshots(account, btc_symbol=btc_symbol, eth_symbol=symbol)
+        open_orders = [
+            row for row in list(account.open_orders())
+            if str(row.get("coin") or "") == symbol
+        ]
     except Exception as exc:
         warnings.append(f"overlay truth read failed:{type(exc).__name__}: {exc}")
         return OverlayResult(status="error", warnings=tuple(warnings), state=state.leg.state.value)
 
+    state.symbol = symbol
+    state.account_mode = str(getattr(overlay_snapshot, "account_mode", "") or "")
+    state.last_truth_ms = now_ms
+
     if float(getattr(overlay_snapshot, "perp_short_qty", 0.0) or 0.0) > 1e-8:
-        warnings.append("overlay account has short BTC position; freeze")
+        warnings.append(f"overlay account has short {symbol} position; freeze")
+        if live:
+            _cancel_entry_orders(client, symbol, state, open_orders, warnings, actions)
+            if loaded_state is not None or actions:
+                _save(store, state, now_ms)
         return OverlayResult(status="frozen", warnings=tuple(warnings), state=state.leg.state.value)
+
+    unknown_orders = _unknown_symbol_orders(open_orders, symbol)
+    if unknown_orders:
+        warnings.append(f"unknown/manual {symbol} orders present:{len(unknown_orders)}; freeze")
+        if live:
+            _cancel_entry_orders(client, symbol, state, open_orders, warnings, actions)
+            if loaded_state is not None or actions:
+                _save(store, state, now_ms)
+        return OverlayResult(
+            status="frozen", actions=tuple(actions), warnings=tuple(warnings), state=state.leg.state.value,
+        )
 
     if not live:
         if is_flat(state.leg):
-            on_anchor_update(state.leg, last_price)
-        intent = overlay_intent(config, state, float(getattr(main_snapshot, "spot_btc", 0.0) or 0.0), last_price, client)
+            on_anchor_update(state.leg, eth_price)
+        intent = overlay_intent(
+            config,
+            state,
+            btc_snapshot,
+            overlay_snapshot,
+            btc_price=btc_price,
+            eth_price=eth_price,
+            client=client,
+            heartbeat=heartbeat,
+            heartbeat_reasons=heartbeat_reasons,
+        )
         return OverlayResult(status="dry_run", warnings=tuple(warnings), state=state.leg.state.value, intent=intent)
 
     proceed = _reconcile_fills(
-        overlay_account, client, symbol, state, params, overlay_snapshot, open_orders,
-        last_price, maker_fee, taker_fee, sl_slip, warnings, actions,
+        account, client, symbol, state, params, overlay_snapshot, open_orders,
+        eth_price, maker_fee, taker_fee, sl_slip, warnings, actions,
     )
     if not proceed:
         _save(store, state, now_ms)
         return OverlayResult(status="waiting", actions=tuple(actions), warnings=tuple(warnings), state=state.leg.state.value)
 
     if is_flat(state.leg):
-        on_anchor_update(state.leg, last_price)
+        on_anchor_update(state.leg, eth_price)
+        want_px = desired_entry_px(state.leg.anchor, params.drop_trigger)
+        order_px, _gapped = _entry_rest_px(want_px, eth_price)
+        sizing_warnings: list[str] = []
+        _size, order_notional, _target = _desired_entry_size(
+            config,
+            overlay_cfg,
+            overlay_snapshot,
+            float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0),
+            btc_price,
+            order_px,
+            client,
+            symbol,
+            sizing_warnings,
+        )
+        risk_gate = _entry_risk_gate(
+            config,
+            overlay_cfg,
+            btc_snapshot,
+            overlay_snapshot,
+            btc_price=btc_price,
+            order_notional=order_notional,
+            heartbeat=heartbeat,
+        )
+        warnings.extend(sizing_warnings)
+        if heartbeat_reasons or not risk_gate.allowed:
+            warnings.extend(risk_gate.reasons)
+            _cancel_entry_orders(client, symbol, state, open_orders, warnings, actions)
+            if loaded_state is not None or actions:
+                _save(store, state, now_ms)
+            return OverlayResult(
+                status="frozen",
+                actions=tuple(actions),
+                warnings=tuple(dict.fromkeys(warnings)),
+                state=state.leg.state.value,
+                intent=overlay_intent(
+                    config,
+                    state,
+                    btc_snapshot,
+                    overlay_snapshot,
+                    btc_price=btc_price,
+                    eth_price=eth_price,
+                    client=client,
+                    heartbeat=heartbeat,
+                    heartbeat_reasons=heartbeat_reasons,
+                ),
+            )
         if _cancel_flat_stale_sl(client, symbol, state, open_orders, warnings, actions):
             _maintain_entry(
                 config, overlay_cfg, client, symbol, state, overlay_snapshot, open_orders,
-                float(getattr(main_snapshot, "spot_btc", 0.0) or 0.0), last_price, now_ms,
+                float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0), btc_price, eth_price, now_ms,
                 warnings, actions, live=live,
             )
     else:
         _maintain_tp_sl(config, overlay_cfg, client, symbol, state, open_orders, now_ms, warnings, actions, live=live)
 
     _save(store, state, now_ms)
-    return OverlayResult(status="ok", actions=tuple(actions), warnings=tuple(warnings), state=state.leg.state.value)
+    status = "protect_only" if heartbeat_reasons and not is_flat(state.leg) else "ok"
+    return OverlayResult(status=status, actions=tuple(actions), warnings=tuple(warnings), state=state.leg.state.value)
 
 
 def _build_overlay_runtime(config: dict[str, Any], *, live: bool = False):
-    overlay_cfg = _overlay_cfg(config)
-    execution = config.get("execution") or {}
-    hl = config.get("hyperliquid", {}) or {}
-    overlay_client = HyperliquidHodlClient.from_env(
-        overlay_cfg.get("env_path", "configs/.env.overlay"),
-        base_url=hl.get("base_url", "https://api.hyperliquid.xyz"),
-        timeout_seconds=int(hl.get("timeout_seconds", 10)),
-    )
-    overlay_account = HyperliquidAccountMonitor(overlay_client.exchange.info, overlay_client.account_address)
-    _main_client, main_account, _info = _build_runtime(config, None, None)
-    if live and hasattr(overlay_client, "update_leverage"):
-        overlay_client.update_leverage(
-            execution.get("perp_symbol", "BTC"),
-            int(overlay_cfg.get("leverage", execution.get("leverage", 5))),
-            True,
-        )
-    return overlay_client, overlay_account, main_account, overlay_client.exchange.info
+    client, account, info = _build_runtime(config, None, None)
+    return client, account, info
 
 
 def run_once(config_path: str = str(ROOT / "configs" / "config.yaml"), *, execute: bool = False,
-             client: Any | None = None, overlay_account: Any | None = None,
-             main_account: Any | None = None, signal: Any | None = None,
+             client: Any | None = None, account: Any | None = None,
+             overlay_account: Any | None = None, main_account: Any | None = None,
+             signal: Any | None = None, btc_price: float | None = None,
              now_ms: int | None = None) -> str:
     config = load_config(config_path)
     config["__config_path__"] = config_path
@@ -645,37 +896,50 @@ def run_once(config_path: str = str(ROOT / "configs" / "config.yaml"), *, execut
         and bool(overlay_cfg.get("enable", False))
         and str((config.get("execution") or {}).get("execution_target", "")).lower() == "mainnet"
     )
-    if live:
-        heartbeat_warning = _main_heartbeat_warning(config, now_ms)
-        if heartbeat_warning is not None:
-            return format_result(OverlayResult(status="frozen", warnings=(heartbeat_warning,)))
-    if client is None or overlay_account is None or main_account is None:
-        client, overlay_account, main_account, info = _build_overlay_runtime(config, live=live)
+    injected_account = account or overlay_account or main_account
+    if client is None or injected_account is None:
+        client, account, info = _build_overlay_runtime(config, live=live)
     else:
+        account = injected_account
         info = getattr(getattr(client, "exchange", None), "info", None)
+    overlay_symbol = str(overlay_cfg.get("symbol") or "ETH")
+    btc_symbol = str((config.get("strategy") or {}).get("symbol") or (config.get("execution") or {}).get("perp_symbol") or "BTC")
     if signal is None:
         signal = load_market_signal(
             info,
-            symbol=(config.get("execution") or {}).get("perp_symbol", "BTC"),
+            symbol=overlay_symbol,
             base_interval=(config.get("strategy") or {}).get("base", "15m"),
             ema_interval=(config.get("strategy") or {}).get("ema_timeframe", "1d"),
             now_ms=now_ms,
         )
-    store = OverlayStateStore(overlay_cfg.get("state_path") or str(ROOT / "data" / "overlay_state.json"))
+    if btc_price is None:
+        mids = info.all_mids() if info is not None and hasattr(info, "all_mids") else {}
+        btc_price = _f(mids.get(btc_symbol), 0.0)
+    if btc_price <= 0.0:
+        return format_result(OverlayResult(status="error", warnings=(f"invalid BTC midpoint:{btc_price!r}",)))
+    store = OverlayStateStore(overlay_cfg.get("state_path") or str(ROOT / "data" / "eth_overlay_state.json"))
     result = maintain_overlay(
-        config, client, overlay_account, main_account, store,
-        last_price=float(signal.last_price), now_ms=now_ms, live=live,
+        config, client, account, store,
+        eth_price=float(signal.last_price), btc_price=float(btc_price), now_ms=now_ms, live=live,
     )
-    if live and result.status in ("ok", "waiting"):
+    if live and result.status in ("ok", "waiting", "protect_only"):
         try:
             state = store.load()
-            snap = overlay_account.snapshot(symbol=(config.get("execution") or {}).get("perp_symbol", "BTC"), spot_token="UBTC")
+            _btc_snap, snap = _snapshots(account, btc_symbol=btc_symbol, eth_symbol=overlay_symbol)
             if state is not None:
-                OverlayNavStore(overlay_cfg.get("nav_store") or str(ROOT / "data" / "overlay_nav.jsonl")).append(
+                OverlayNavStore(overlay_cfg.get("nav_store") or str(ROOT / "data" / "eth_overlay_nav.jsonl")).append(
                     ts=now_ms,
                     account_value=float(getattr(snap, "equity_usd", 0.0) or 0.0),
                     position_szi=float(getattr(snap, "perp_long_qty", 0.0) or 0.0),
                     state=state.leg.state.value,
+                    entry_px=float(getattr(snap, "perp_long_entry", 0.0) or 0.0),
+                    upl_usd=float(getattr(snap, "perp_upl", 0.0) or 0.0),
+                    account_mode=str(getattr(snap, "account_mode", "") or ""),
+                    account_ratio=(
+                        getattr(snap, "portfolio_margin_ratio", None)
+                        if str(getattr(snap, "account_mode", "") or "") == "portfolio_margin"
+                        else getattr(snap, "unified_account_ratio", None)
+                    ),
                 )
         except Exception:
             pass

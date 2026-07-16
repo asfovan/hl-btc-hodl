@@ -386,6 +386,10 @@ def test_run_once_live_executes_and_saves(tmp_path) -> None:
     assert client.calls[0][0] == "market_close"
     assert client.calls[-1][0] == "market_open"
     assert (tmp_path / "state.json").exists()
+    heartbeat = json.loads((tmp_path / "main_engine_heartbeat.json").read_text(encoding="utf-8"))
+    assert heartbeat["successful_at_ms"] == 2000
+    assert heartbeat["fsm_state"] == "HEDGED"
+    assert heartbeat["new_risk_allowed"] is True
 
 
 def test_run_once_live_appends_nav_snapshot(tmp_path) -> None:
@@ -643,6 +647,57 @@ def test_run_once_freezes_missed_cross_bar(monkeypatch, tmp_path) -> None:
     assert "市价平" not in out
     assert "市价卖" not in out
     assert state_path.read_bytes() == before
+
+
+def test_live_gap_freezes_overlay_without_renewing_success_heartbeat(monkeypatch, tmp_path) -> None:
+    cfg = _config(tmp_path, execution_target="mainnet")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
+                         "hedge_entry": 0.0, "hedge_low": 0.0},
+            "ledger": {"spot_btc": 1.0, "usdc": 0.0, "long_qty": 1.0,
+                       "long_entry": 100.0, "short_qty": 0.0, "short_entry": 0.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    heartbeat_path = tmp_path / "main_engine_heartbeat.json"
+    heartbeat_path.write_text(
+        json.dumps({
+            "successful_at_ms": 1500,
+            "fsm_state": "NAKED_LONG",
+            "bar_open_ms": 1000,
+            "new_risk_allowed": True,
+            "account_mode": "unified",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: [
+        MarketSignal(bar_open_ms=2000, prev_close=101.0, close=99.0,
+                     prev_ema=100.0, ema=100.0, last_price=98.0),
+        MarketSignal(bar_open_ms=3000, prev_close=99.0, close=98.0,
+                     prev_ema=100.0, ema=100.0, last_price=98.0),
+    ])
+
+    out = run_once(
+        str(cfg),
+        execute=True,
+        client=FakeClient(),
+        account=FakeAccount(AccountSnapshot(
+            spot_btc=1.0,
+            perp_long_qty=1.0,
+            perp_long_entry=100.0,
+            account_mode="unified",
+        )),
+        now_ms=4000,
+    )
+
+    assert "gap_frozen:new_bars=2" in out
+    heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+    assert heartbeat["successful_at_ms"] == 1500
+    assert heartbeat["new_risk_allowed"] is False
+    assert heartbeat["bar_open_ms"] == 3000
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:

@@ -59,3 +59,17 @@ def test_inner_lock_acquires_while_wrapper_holds_its_own_lock(tmp_path) -> None:
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def test_overlay_account_lock_is_the_main_engine_lock() -> None:
+    from bot.overlay_watcher import DEFAULT_ACCOUNT_LOCK
+
+    assert DEFAULT_ACCOUNT_LOCK == "/tmp/hl-btc-hodl_state_engine.lock"
+
+
+def test_shared_account_lock_blocks_overlay_poll(tmp_path) -> None:
+    shared = str(tmp_path / "state_engine.lock")
+    with nonblocking_lock(shared) as main_locked:
+        assert main_locked is True
+        with nonblocking_lock(shared) as overlay_locked:
+            assert overlay_locked is False
