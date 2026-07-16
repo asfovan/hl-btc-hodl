@@ -347,7 +347,7 @@ ETH watcher 已按小资金灰度上线：
 | 项目 | 实际值 |
 | --- | --- |
 | no_agent task | `5d2bb126af99` |
-| schedule | `0,2-15,17-30,32-45,47-59 * * * *` |
+| schedule | `2-14,17-29,32-44,47-59 * * * *` |
 | Overlay FSM | `FLAT` |
 | ETH 真仓 | flat |
 | anchor | `$1,884.35` |
@@ -360,8 +360,9 @@ ETH watcher 已按小资金灰度上线：
 bot-owned ETH entry；没有 ETH position、TP 或 SL，符合 FLAT 状态语义。Dashboard 已显示 ETH Overlay
 `FLAT`、anchor 与 entry trigger，Open Positions 仍为 0。
 
-最初每分钟调度与主引擎分钟存在竞态：共享锁虽能防同时变更账户，但可能让主引擎整拍跳过。已修正为
-Overlay 主动避开 `:01/:16/:31/:46`，主引擎继续使用 `1,16,31,46 * * * *`；两者仍共享
+最初每分钟调度与主引擎分钟存在竞态：共享锁虽能防同时变更账户，但可能让主引擎整拍跳过。仅避开
+`:01/:16/:31/:46` 仍不够，因为前一分钟启动的 55 秒 watcher 可能跨到主引擎分钟。最终 schedule 同时
+排除主引擎分钟及其前一分钟；主引擎继续使用 `1,16,31,46 * * * *`，两者仍共享
 `/tmp/hl-btc-hodl_state_engine.lock` 作为第二层互斥。修正后主引擎已成功补跑并刷新 heartbeat。
 
 下一验收点是 entry 自然成交后的真实 ETH qty 对账、TP1/TP2/TP3 与 SL new-first 挂单；在完整 reset

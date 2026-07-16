@@ -38,7 +38,8 @@
 - no_agent 主引擎任务：`cc99dedccc43`。
 - no_agent split watcher 任务：`7ab43d92bed1`，生产必须保持 paused。
 - no_agent ETH Overlay watcher 任务：`5d2bb126af99`，生产小资金灰度保持 active；schedule 必须为
-  `0,2-15,17-30,32-45,47-59 * * * *`，主动避开主引擎的 `:01/:16/:31/:46`，共享锁是第二层保护。
+  `2-14,17-29,32-44,47-59 * * * *`，主动避开主引擎的 `:01/:16/:31/:46` 及其前一分钟，
+  防止 55 秒 watcher 跨分钟占锁；共享锁是第二层保护。
 - no_agent 只读日报任务：`a797c93f27ad`。
 - 主引擎推荐 cron：`1,16,31,46 * * * *`，命令必须包含主引擎的 `--execute` 第二闸。
 - split watcher 即使被误启动，也必须同时满足 `variant=unhedge_2x` 和 CLI `--execute` 才可能执行；P0 配置会先阻断。
