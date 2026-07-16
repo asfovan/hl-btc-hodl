@@ -23,6 +23,9 @@ def test_overlay_state_store_roundtrip(tmp_path) -> None:
         symbol="ETH",
         account_mode="unified",
         realized_usd=12.5,
+        cycle_started_ms=100,
+        owned_order_slots={"1": "entry", "9": "sl"},
+        processed_fill_keys=["tid:123"],
         updated_ms=123,
         last_truth_ms=122,
     )
@@ -36,10 +39,28 @@ def test_overlay_state_store_roundtrip(tmp_path) -> None:
     assert loaded.orders.entry_oid == 1
     assert loaded.orders.sl_oid == 9
     assert loaded.realized_usd == 12.5
+    assert loaded.cycle_started_ms == 100
+    assert loaded.owned_order_slots == {"1": "entry", "9": "sl"}
+    assert loaded.processed_fill_keys == ["tid:123"]
     assert loaded.updated_ms == 123
     assert loaded.symbol == "ETH"
     assert loaded.account_mode == "unified"
     assert loaded.last_truth_ms == 122
+
+
+def test_overlay_state_migrates_order_ownership(tmp_path) -> None:
+    path = tmp_path / "overlay_state.json"
+    path.write_text(json.dumps({
+        "leg": {"state": "FLAT", "anchor": 2000.0},
+        "orders": {"entry_oid": 77, "entry_cloid": "0xabc"},
+        "updated_ms": 1234,
+    }), encoding="utf-8")
+
+    loaded = OverlayStateStore(path).load()
+
+    assert loaded is not None
+    assert loaded.cycle_started_ms == 1234
+    assert loaded.owned_order_slots == {"77": "entry"}
 
 
 def test_overlay_nav_store_appends_jsonl(tmp_path) -> None:

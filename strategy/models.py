@@ -23,7 +23,6 @@ class StrategyParams:
     tp_pct: float = 4.0
     sl_pct: float = 3.0
     naked_stop_pct: float = 5.0
-    long_overlay_mult: float = 1.0
 
     @property
     def tp_frac(self) -> float:

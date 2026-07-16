@@ -30,6 +30,8 @@ class AccountSnapshot:
     total_notional_usd: float = 0.0
     cross_maintenance_margin_used_usd: float = 0.0
     unified_account_ratio: float | None = None
+    # Kept as raw exchange telemetry for research/migrations; production entry
+    # policy is hardcoded to unified_account_ratio and never selects this field.
     portfolio_margin_ratio: float | None = None
     withdrawable_usd: float = 0.0
     borrowed_usdc: float = 0.0

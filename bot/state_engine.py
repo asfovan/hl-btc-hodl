@@ -69,7 +69,6 @@ def _strategy_params(cfg: dict[str, Any]) -> StrategyParams:
         tp_pct=_f(strat.get("tp_pct"), 4.0),
         sl_pct=_f(strat.get("sl_pct"), 3.0),
         naked_stop_pct=_f(strat.get("naked_stop_pct"), 5.0),
-        long_overlay_mult=_f(strat.get("long_overlay_mult"), 1.0),
     )
 
 
@@ -474,7 +473,7 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
                     ack["max_debt_ratio"] = max_debt_ratio
                     out.append(ack)
                     break
-                target = s.spot_btc * params.long_overlay_mult
+                target = s.spot_btc
                 missing = max(0.0, target - s.perp_long_qty)
                 if _tradeable_btc(missing, cfg, price):
                     adjusted = OrderIntent("perp_long", "buy", missing, note=intent.note)
@@ -593,8 +592,7 @@ def _cancel_long_stops(snapshot: AccountSnapshot, cfg: dict[str, Any], client: A
 def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any,
                         params: StrategyParams, *, live: bool, price: float = 0.0,
                         account: Any | None = None) -> list[dict[str, Any]]:
-    strat = cfg.get("strategy", {}) or {}
-    if _variant(cfg) != VARIANT_UNHEDGE_2X or not strat.get("naked_stop_intrabar", False):
+    if _variant(cfg) != VARIANT_UNHEDGE_2X:
         return []
     intent = long_stop_intent(state.strategy, snapshot.perp_long_qty, params)
     existing = list(snapshot.long_stops)
@@ -657,7 +655,7 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
         return []
     if state.strategy.state != NAKED_LONG or snapshot.perp_short_qty > 1e-8:
         return []
-    desired = snapshot.spot_btc * params.long_overlay_mult
+    desired = snapshot.spot_btc
     missing = desired - snapshot.perp_long_qty
     if desired <= 0.0 or missing <= max(1e-8, desired * 0.01):
         return []
@@ -776,7 +774,6 @@ def run_once(
     is_split = bool(
         not gap_frozen
         and variant == VARIANT_UNHEDGE_2X
-        and (cfg.get("strategy", {}) or {}).get("naked_stop_intrabar", False)
         and split_fired(
             state.strategy,
             snapshot.perp_long_qty,

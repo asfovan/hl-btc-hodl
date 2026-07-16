@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -30,13 +30,16 @@ class OverlayBotState:
     symbol: str = "ETH"
     account_mode: str = ""
     realized_usd: float = 0.0
+    cycle_started_ms: int = 0
+    owned_order_slots: dict[str, str] = field(default_factory=dict)
+    processed_fill_keys: list[str] = field(default_factory=list)
     updated_ms: int = 0
     last_truth_ms: int = 0
 
     @classmethod
     def fresh(cls, anchor: float, *, now_ms: int = 0) -> "OverlayBotState":
         return cls(leg=OverlayLeg(state=OverlayState.FLAT, anchor=anchor),
-                   orders=OverlayOrderAnchors(), updated_ms=now_ms)
+                   orders=OverlayOrderAnchors(), cycle_started_ms=now_ms, updated_ms=now_ms)
 
 
 def _leg_from_raw(raw: dict[str, Any]) -> OverlayLeg:
@@ -60,14 +63,33 @@ class OverlayStateStore:
         if not self.path.exists():
             return None
         raw = json.loads(self.path.read_text(encoding="utf-8"))
+        orders = OverlayOrderAnchors(**(raw.get("orders") or {}))
+        owned_order_slots = {
+            str(key): str(value)
+            for key, value in (raw.get("owned_order_slots") or {}).items()
+        }
+        for slot, oid in (
+            ("entry", orders.entry_oid),
+            ("tp1", orders.tp1_oid),
+            ("tp2", orders.tp2_oid),
+            ("tp3", orders.tp3_oid),
+            ("sl", orders.sl_oid),
+        ):
+            if oid is not None:
+                owned_order_slots.setdefault(str(oid), slot)
+        updated_ms = int(raw.get("updated_ms") or 0)
+        last_truth_ms = int(raw.get("last_truth_ms") or 0)
         return OverlayBotState(
             leg=_leg_from_raw(raw.get("leg") or {}),
-            orders=OverlayOrderAnchors(**(raw.get("orders") or {})),
+            orders=orders,
             symbol=str(raw.get("symbol") or "ETH"),
             account_mode=str(raw.get("account_mode") or ""),
             realized_usd=float(raw.get("realized_usd") or 0.0),
-            updated_ms=int(raw.get("updated_ms") or 0),
-            last_truth_ms=int(raw.get("last_truth_ms") or 0),
+            cycle_started_ms=int(raw.get("cycle_started_ms") or updated_ms or last_truth_ms),
+            owned_order_slots=owned_order_slots,
+            processed_fill_keys=[str(value) for value in (raw.get("processed_fill_keys") or [])],
+            updated_ms=updated_ms,
+            last_truth_ms=last_truth_ms,
         )
 
     def save(self, state: OverlayBotState) -> None:
@@ -87,6 +109,9 @@ class OverlayStateStore:
             "symbol": state.symbol,
             "account_mode": state.account_mode,
             "realized_usd": state.realized_usd,
+            "cycle_started_ms": int(state.cycle_started_ms),
+            "owned_order_slots": dict(state.owned_order_slots),
+            "processed_fill_keys": list(state.processed_fill_keys),
             "updated_ms": int(state.updated_ms),
             "last_truth_ms": int(state.last_truth_ms),
         }

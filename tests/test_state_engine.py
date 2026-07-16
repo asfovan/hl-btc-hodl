@@ -51,8 +51,6 @@ strategy:
   tp_pct: 4.0
   sl_pct: 3.0
   naked_stop_pct: 5.0
-  long_overlay_mult: 1.0
-  naked_stop_intrabar: true
 risk:
   reconcile_overlay: true
   max_debt_ratio: 0.60
@@ -196,7 +194,6 @@ def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
     text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
     text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
     text = text.replace("variant: unhedge_2x", "variant: base")
-    text = text.replace("naked_stop_intrabar: true", "naked_stop_intrabar: false")
     cfg.write_text(text, encoding="utf-8")
     return cfg
 
@@ -206,7 +203,7 @@ def _production_config(tmp_path: Path) -> Path:
     text = cfg.read_text(encoding="utf-8")
     text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
     text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
-    text = text.replace("  naked_stop_intrabar: true", "  naked_stop_intrabar: true\n  overlay:\n    enable: true")
+    text = text.replace("  naked_stop_pct: 5.0", "  naked_stop_pct: 5.0\n  overlay:\n    enable: true")
     cfg.write_text(text, encoding="utf-8")
     return cfg
 

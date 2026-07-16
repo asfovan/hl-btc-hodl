@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,8 +31,6 @@ from strategy.overlay_machine import (
 _HODLETH_HEX = "484f444c455448"
 _LEGACY_HODLOV_HEX = "484f444c4f56"
 _SLOTS = {"e": "65", "t0": "30", "t1": "31", "t2": "32", "s": "73"}
-_FILLED_STATUS = ("filled", "triggered")
-_CANCELED_STATUS = ("canceled", "cancelled", "rejected", "not found")
 
 
 @dataclass(frozen=True)
@@ -67,6 +66,18 @@ class EntryGate:
             "account_ratio": self.account_ratio,
             "reasons": list(self.reasons),
         }
+
+
+@dataclass(frozen=True)
+class OwnedFill:
+    key: str
+    oid: int
+    slot: str
+    time_ms: int
+    size: float
+    price: float
+    closed_pnl: float
+    fee: float
 
 
 def _overlay_cfg(config: dict[str, Any]) -> dict[str, Any]:
@@ -227,20 +238,26 @@ def _save(store: OverlayStateStore, state: OverlayBotState, now_ms: int) -> None
 def _set_entry(state: OverlayBotState, oid: int | None, cloid: str | None) -> None:
     state.orders.entry_oid = oid
     state.orders.entry_cloid = cloid
+    if oid is not None:
+        state.owned_order_slots[str(oid)] = "entry"
 
 
 def _set_tp(state: OverlayBotState, idx: int, oid: int | None, cloid: str | None) -> None:
     setattr(state.orders, f"tp{idx + 1}_oid", oid)
     setattr(state.orders, f"tp{idx + 1}_cloid", cloid)
+    if oid is not None:
+        state.owned_order_slots[str(oid)] = f"tp{idx + 1}"
+
+
+def _set_sl(state: OverlayBotState, oid: int | None, cloid: str | None) -> None:
+    state.orders.sl_oid = oid
+    state.orders.sl_cloid = cloid
+    if oid is not None:
+        state.owned_order_slots[str(oid)] = "sl"
 
 
 def _get_tp(state: OverlayBotState, idx: int) -> tuple[int | None, str | None]:
     return getattr(state.orders, f"tp{idx + 1}_oid"), getattr(state.orders, f"tp{idx + 1}_cloid")
-
-
-def _clear_tps(state: OverlayBotState) -> None:
-    for idx in range(3):
-        _set_tp(state, idx, None, None)
 
 
 def _cancel(client: Any, symbol: str, oid: int | None, warnings: list[str], actions: list[str]) -> bool:
@@ -256,152 +273,219 @@ def _cancel(client: Any, symbol: str, oid: int | None, warnings: list[str], acti
 
 
 def _place_limit(client: Any, symbol: str, is_buy: bool, size: float, px: float,
-                 *, reduce_only: bool, cloid: str) -> tuple[int | None, str]:
+                 *, reduce_only: bool, cloid: str) -> tuple[int, str]:
     resp = client.place_limit_alo(symbol, is_buy, size, px, reduce_only=reduce_only, cloid=cloid)
     oid = resp.get("orderId") or resp.get("oid")
-    return (int(oid) if oid is not None else None), cloid
+    if oid is None:
+        raise RuntimeError("order response missing oid")
+    return int(oid), cloid
 
 
-def _place_sl(client: Any, symbol: str, size: float, trigger_px: float, cloid: str) -> tuple[int | None, str]:
+def _place_sl(client: Any, symbol: str, size: float, trigger_px: float, cloid: str) -> tuple[int, str]:
     resp = client.place_trigger(symbol, False, size, trigger_px, "sl", True, cloid=cloid)
     oid = resp.get("orderId") or resp.get("oid")
-    return (int(oid) if oid is not None else None), cloid
+    if oid is None:
+        raise RuntimeError("order response missing oid")
+    return int(oid), cloid
 
 
-def _book_tp_progress(state: OverlayBotState, params: OverlayParams, live_size: float,
-                      maker_fee: float, actions: list[str]) -> None:
-    leg = state.leg
-    step = 1e-10
-    tp_pxs = desired_tp_pxs(leg.entry_px, params.drop_trigger, params.tp_ladder)
-    tp_legs = tp_leg_contracts(leg.contracts_open, params.tp_splits, step)
-    prev_remaining = leg.contracts_remaining
-    live_size = max(0.0, live_size)
-    filled_before = max(0.0, leg.contracts_open - prev_remaining)
-    filled_after = min(leg.contracts_open, max(filled_before, leg.contracts_open - live_size))
-    for idx, qty in enumerate(tp_legs):
-        before_i = min(max(filled_before - sum(tp_legs[:idx]), 0.0), qty)
-        after_i = min(max(filled_after - sum(tp_legs[:idx]), 0.0), qty)
-        delta = after_i - before_i
-        if delta > 1e-9:
-            close_px = tp_pxs[idx]
-            state.realized_usd += (close_px - leg.entry_px) * delta - close_px * delta * maker_fee
-            actions.append(f"tp{idx + 1}_fill:{delta:.8f}")
-        if after_i >= qty - 1e-9:
-            leg.tp_done |= (1 << idx)
-    leg.contracts_remaining = round(live_size, 10)
-    leg.notional_usd = leg.contracts_remaining * leg.entry_px
+def _strict_fill_number(row: dict[str, Any], key: str) -> float:
+    value = row.get(key)
+    try:
+        out = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} is not numeric:{value!r}") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{key} is not finite:{value!r}")
+    return out
 
 
-def _status_text(row: Any) -> str:
-    return str(row or "").lower()
+def _fill_key(row: dict[str, Any], oid: int) -> str:
+    tid = row.get("tid")
+    if tid not in (None, ""):
+        return f"tid:{tid}"
+    return "fill:" + ":".join(
+        str(row.get(key) or "")
+        for key in ("coin", "time", "dir", "side", "px", "sz", "closedPnl", "fee")
+    ) + f":{oid}"
 
 
-def _classify_sl_terminal(account: Any, oid: int | None) -> bool | None:
-    if oid is None or not hasattr(account, "order_status"):
+def _owned_fills(account: Any, symbol: str, state: OverlayBotState, now_ms: int,
+                 warnings: list[str]) -> list[OwnedFill] | None:
+    if not state.owned_order_slots:
+        return []
+    if not hasattr(account, "user_fills"):
+        warnings.append("user fills unavailable; cannot reconcile owned orders")
         return None
-    row = account.order_status(int(oid))
-    text = _status_text(row)
-    if any(s in text for s in _FILLED_STATUS):
-        return True
-    if any(s in text for s in _CANCELED_STATUS):
-        return False
-    return None
+    try:
+        rows = account.user_fills(
+            start_time=max(0, int(state.cycle_started_ms) - 300_000),
+            end_time=int(now_ms),
+        )
+    except Exception as exc:
+        warnings.append(f"user fills read failed:{type(exc).__name__}: {exc}; retry next tick")
+        return None
+
+    fills: list[OwnedFill] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        if str(row.get("coin") or "") != symbol:
+            continue
+        oid = _oid(row)
+        if oid is None:
+            continue
+        slot = state.owned_order_slots.get(str(oid))
+        if slot is None:
+            continue
+        if slot not in {"entry", "tp1", "tp2", "tp3", "sl"}:
+            warnings.append(f"invalid owned order slot oid={oid}:{slot!r}; retry next tick")
+            return None
+        try:
+            price = _strict_fill_number(row, "px")
+            size = _strict_fill_number(row, "sz")
+            closed_pnl = _strict_fill_number(row, "closedPnl")
+            fee = _strict_fill_number(row, "fee")
+            time_ms = int(row.get("time"))
+            fee_token = str(row.get("feeToken") or "")
+            if price <= 0.0 or size <= 0.0:
+                raise ValueError(f"non-positive px/sz:{price}/{size}")
+            if time_ms < 0:
+                raise ValueError(f"negative time:{time_ms}")
+            if fee_token != "USDC":
+                raise ValueError(f"unexpected feeToken:{fee_token!r}")
+        except (TypeError, ValueError) as exc:
+            warnings.append(f"invalid owned fill oid={oid}:{exc}; retry next tick")
+            return None
+        key = _fill_key(row, oid)
+        if key in seen:
+            continue
+        seen.add(key)
+        fills.append(OwnedFill(
+            key=key,
+            oid=oid,
+            slot=slot,
+            time_ms=time_ms,
+            size=size,
+            price=price,
+            closed_pnl=closed_pnl,
+            fee=fee,
+        ))
+    return sorted(fills, key=lambda fill: (fill.time_ms, fill.key))
+
+
+def _finish_overlay_cycle(state: OverlayBotState, last_price: float, now_ms: int) -> None:
+    on_reset(state.leg, last_price)
+    state.orders = type(state.orders)()
+    state.cycle_started_ms = int(now_ms)
+    state.owned_order_slots.clear()
+    state.processed_fill_keys.clear()
 
 
 def _reconcile_fills(account: Any, client: Any, symbol: str, state: OverlayBotState,
                      params: OverlayParams, snapshot: Any, open_orders: list[dict[str, Any]],
-                     last_price: float, maker_fee: float, taker_fee: float, sl_slip: float,
+                     last_price: float, now_ms: int,
                      warnings: list[str], actions: list[str]) -> bool:
     leg = state.leg
     live_size = float(getattr(snapshot, "perp_long_qty", 0.0) or 0.0)
     live_entry = float(getattr(snapshot, "perp_long_entry", 0.0) or 0.0)
     tol = 1e-8
 
-    if is_flat(leg):
-        if live_size > tol:
-            entry_px = live_entry or desired_entry_px(leg.anchor, params.drop_trigger)
-            on_entry_fill(leg, entry_px, entry_px * live_size, live_size)
-            _set_entry(state, None, None)
-            actions.append(f"entry_fill:{live_size:.8f}")
-            for row in _orders_for_slot(open_orders, "e", symbol):
-                _cancel(client, symbol, _oid(row), warnings, actions)
-        return True
+    fills = _owned_fills(account, symbol, state, now_ms, warnings)
+    if fills is None:
+        return False
+    processed = set(state.processed_fill_keys)
+    new_fills = [fill for fill in fills if fill.key not in processed]
+    new_entry_qty = sum(fill.size for fill in new_fills if fill.slot == "entry")
+    new_close_fills = [fill for fill in new_fills if fill.slot != "entry"]
+    new_close_qty = sum(fill.size for fill in new_close_fills)
 
-    if live_size > leg.contracts_remaining + tol:
-        filled_tp = max(0.0, leg.contracts_open - leg.contracts_remaining)
-        extra = live_size - leg.contracts_remaining
-        leg.entry_px = live_entry or leg.entry_px
-        leg.contracts_open = round(live_size + filled_tp, 10)
-        leg.contracts_remaining = live_size
-        leg.notional_usd = leg.entry_px * leg.contracts_open
-        actions.append(f"entry_extra_fill:{extra:.8f}")
+    if is_flat(leg):
+        if live_size <= tol:
+            if new_fills:
+                warnings.append("owned fills not visible in ETH position snapshot; retry next tick")
+                return False
+            return True
+        if new_entry_qty + tol < live_size or new_close_qty > tol:
+            warnings.append(
+                f"live ETH LONG lacks matching owned entry fills:live={live_size:.8f}:owned={new_entry_qty:.8f}"
+            )
+            return False
+        if not math.isfinite(live_entry) or live_entry <= 0.0:
+            warnings.append(f"invalid real ETH entry price:{live_entry!r}; retry next tick")
+            return False
+    else:
+        expected_live = leg.contracts_remaining + new_entry_qty - new_close_qty
+        qty_tol = tol
+        if abs(expected_live - live_size) > qty_tol:
+            warnings.append(
+                "ETH position change lacks matching owned fills:"
+                f"prev={leg.contracts_remaining:.8f}:entry={new_entry_qty:.8f}:"
+                f"close={new_close_qty:.8f}:live={live_size:.8f}"
+            )
+            return False
+        if new_entry_qty > tol and live_size > tol and (not math.isfinite(live_entry) or live_entry <= 0.0):
+            warnings.append(f"invalid real ETH entry price:{live_entry!r}; retry next tick")
+            return False
+        if live_size <= tol and not new_close_fills:
+            warnings.append("full ETH close has no owned fill attribution; retry next tick")
+            return False
+
+    if is_flat(leg) and live_size > tol:
+        on_entry_fill(leg, live_entry, live_entry * live_size, live_size)
+        _set_entry(state, None, None)
+        actions.append(f"entry_fill:{live_size:.8f}@{live_entry:.8f}")
         for row in _orders_for_slot(open_orders, "e", symbol):
             _cancel(client, symbol, _oid(row), warnings, actions)
-        return True
+    elif not is_flat(leg):
+        if new_entry_qty > tol:
+            leg.entry_px = live_entry
+            leg.contracts_open = round(leg.contracts_open + new_entry_qty, 10)
+            actions.append(f"entry_extra_fill:{new_entry_qty:.8f}@{live_entry:.8f}")
+            for row in _orders_for_slot(open_orders, "e", symbol):
+                _cancel(client, symbol, _oid(row), warnings, actions)
+        leg.contracts_remaining = round(max(0.0, live_size), 10)
+        leg.notional_usd = leg.contracts_remaining * leg.entry_px
 
-    if live_size >= leg.contracts_remaining - tol:
-        return True
+    for fill in new_fills:
+        state.realized_usd += fill.closed_pnl - fill.fee
+        state.processed_fill_keys.append(fill.key)
+        if fill.slot.startswith("tp"):
+            actions.append(f"{fill.slot}_fill:{fill.size:.8f}@{fill.price:.8f}")
+        elif fill.slot == "sl" and live_size > tol:
+            actions.append(f"sl_partial_fill:{fill.size:.8f}@{fill.price:.8f}")
+
+    if not is_flat(leg):
+        tp_sizes = tp_leg_contracts(leg.contracts_open, params.tp_splits, 1e-10)
+        for idx, target_qty in enumerate(tp_sizes):
+            filled_qty = sum(fill.size for fill in fills if fill.slot == f"tp{idx + 1}")
+            if target_qty > 0.0 and filled_qty >= target_qty - max(tol, target_qty * 0.001):
+                leg.tp_done |= (1 << idx)
 
     if live_size > tol:
-        _book_tp_progress(state, params, live_size, maker_fee, actions)
         return True
 
-    try:
-        is_sl = _classify_sl_terminal(account, state.orders.sl_oid)
-    except Exception as exc:
-        warnings.append(f"SL terminal query failed:{type(exc).__name__}: {exc}; retry next tick")
-        return False
-    if is_sl is None:
-        if state.orders.sl_oid is None:
-            # 无 SL 锚(挂单一直失败/崩溃丢锚)且仓位已全平:没有可查的终态,等待不会收敛。
-            # 镜像 OKX 版无锚兜底:按价位启发式归因,先 reset 回 FLAT(纸面归因误差仅诊断口径)。
-            is_sl = last_price <= leg.entry_px
-            warnings.append("full close without SL anchor; price-heuristic attribution "
-                            f"({'SL' if is_sl else 'TP/manual'})")
-        else:
-            warnings.append("full close attribution unknown; retry next tick")
-            return False
-    if is_sl:
-        sl_px = desired_sl_px(leg.entry_px, params.sl) * (1.0 - sl_slip)
-        state.realized_usd += (sl_px - leg.entry_px) * leg.contracts_remaining - sl_px * leg.contracts_remaining * taker_fee
+    final_time = max(fill.time_ms for fill in new_close_fills)
+    final_candidates = [fill for fill in new_close_fills if fill.time_ms == final_time]
+    final_close = next((fill for fill in final_candidates if fill.slot == "sl"), final_candidates[-1])
+    if final_close.slot == "sl":
         on_sl_fill(leg)
-        actions.append("sl_fill")
-    else:
-        _book_tp_progress(state, params, 0.0, maker_fee, actions)
-    on_reset(leg, last_price)
-    _set_entry(state, None, None)
-    _clear_tps(state)
-    state.orders.sl_oid = None
-    state.orders.sl_cloid = None
+        actions.append(f"sl_fill:{final_close.size:.8f}@{final_close.price:.8f}")
+    elif not final_close.slot.startswith("tp"):
+        warnings.append(f"unknown owned close slot:{final_close.slot}; retry next tick")
+        return False
+    _finish_overlay_cycle(state, last_price, now_ms)
     for row in open_orders:
         if _slot_from_cloid(_cl(row)) in ("t0", "t1", "t2", "s") or _is_sl(row, symbol):
             _cancel(client, symbol, _oid(row), warnings, actions)
     return True
 
 
-def _desired_entry_size(config: dict[str, Any], overlay_cfg: dict[str, Any], snapshot: Any,
-                        shared_btc: float, btc_price: float, eth_price: float,
-                        client: Any, symbol: str,
-                        warnings: list[str]) -> tuple[float, float, float]:
+def _desired_entry_size(overlay_cfg: dict[str, Any], shared_btc: float,
+                        btc_price: float, eth_price: float,
+                        client: Any, symbol: str) -> tuple[float, float, float]:
     params = _params(overlay_cfg)
     target_notional = entry_notional(params.mult, shared_btc, btc_price)
-    want_notional = target_notional
-    order_cap = max(0.0, _f(overlay_cfg.get("max_order_notional_usd"), 0.0))
-    position_cap = max(0.0, _f(overlay_cfg.get("max_position_notional_usd"), 0.0))
-    current_notional = max(
-        0.0,
-        float(getattr(snapshot, "perp_long_qty", 0.0) or 0.0) * eth_price,
-    )
-    caps: list[float] = []
-    if order_cap > 0:
-        caps.append(order_cap)
-    if position_cap > 0:
-        caps.append(max(0.0, position_cap - current_notional))
-    cap = min(caps) if caps else None
-    if cap is not None and want_notional > cap:
-        warnings.append(f"overlay USD cap clipped notional {want_notional:.2f}->{cap:.2f}")
-        want_notional = cap
-    size = want_notional / eth_price if eth_price > 0 else 0.0
+    size = target_notional / eth_price if eth_price > 0 else 0.0
     step = _size_step(client, symbol)
     rounded = _round_size_down(size, step)
     return rounded, rounded * eth_price, target_notional
@@ -418,12 +502,11 @@ def _entry_risk_gate(
     heartbeat: MainEngineHeartbeat | None,
 ) -> EntryGate:
     execution = config.get("execution") or {}
-    expected_mode = str(execution.get("expected_account_mode") or "unified")
     account_mode = str(getattr(btc_snapshot, "account_mode", "") or "unknown")
     eth_account_mode = str(getattr(eth_snapshot, "account_mode", "") or "unknown")
     reasons: list[str] = []
-    if account_mode != expected_mode:
-        reasons.append(f"account mode mismatch:{account_mode}!={expected_mode}")
+    if account_mode != "unified":
+        reasons.append(f"account mode mismatch:{account_mode}!=unified")
     if eth_account_mode != account_mode:
         reasons.append(f"BTC/ETH snapshot mode mismatch:{account_mode}!={eth_account_mode}")
     if heartbeat is not None and heartbeat.account_mode and heartbeat.account_mode != account_mode:
@@ -455,26 +538,24 @@ def _entry_risk_gate(
     # extra NAV-percentage reserve would double-count the same BTC hedge capacity.
     total_required = btc_short_reserve + operational_buffer + eth_initial_margin
 
-    if available <= 0.0:
+    if not math.isfinite(available) or available <= 0.0:
         reasons.append("USDC available-after-maintenance unavailable")
     elif available + 1e-9 < total_required:
         reasons.append(f"USDC reserve shortfall:{total_required - available:.2f}")
-    if order_notional <= 0.0:
+    if not math.isfinite(order_notional) or order_notional <= 0.0:
         reasons.append("ETH target notional is zero")
 
-    ratio: float | None
-    if expected_mode == "portfolio_margin":
-        ratio = getattr(btc_snapshot, "portfolio_margin_ratio", None)
-        if ratio is None:
-            reasons.append("portfolio margin ratio unavailable")
-        elif float(ratio) > _f(overlay_cfg.get("max_portfolio_margin_ratio_for_entry"), 0.70):
-            reasons.append(f"portfolio margin ratio too high:{float(ratio):.4f}")
+    ratio = getattr(btc_snapshot, "unified_account_ratio", None)
+    max_ratio = _f((config.get("risk") or {}).get("max_overlay_entry_account_ratio"), 0.70)
+    if ratio is None:
+        reasons.append("unified account ratio unavailable")
+        ratio_value = None
     else:
-        ratio = getattr(btc_snapshot, "unified_account_ratio", None)
-        if ratio is None:
-            reasons.append("unified account ratio unavailable")
-        elif float(ratio) > _f(overlay_cfg.get("max_unified_account_ratio_for_entry"), 0.70):
-            reasons.append(f"unified account ratio too high:{float(ratio):.4f}")
+        ratio_value = float(ratio)
+        if not math.isfinite(ratio_value) or ratio_value < 0.0:
+            reasons.append(f"unified account ratio invalid:{ratio_value!r}")
+        elif ratio_value > max_ratio:
+            reasons.append(f"unified account ratio too high:{ratio_value:.4f}>{max_ratio:.4f}")
 
     return EntryGate(
         allowed=not reasons,
@@ -484,7 +565,7 @@ def _entry_risk_gate(
         operational_buffer_usd=operational_buffer,
         eth_initial_margin_usd=eth_initial_margin,
         total_required_usd=total_required,
-        account_ratio=None if ratio is None else float(ratio),
+        account_ratio=ratio_value,
         reasons=tuple(reasons),
     )
 
@@ -498,24 +579,22 @@ def _cancel_flat_stale_sl(client: Any, symbol: str, state: OverlayBotState, open
         if not _cancel(client, symbol, oid, warnings, actions):
             failed.append(row)
     if failed:
-        state.orders.sl_oid = _oid(failed[0])
-        state.orders.sl_cloid = _cl(failed[0]) or state.orders.sl_cloid
+        _set_sl(state, _oid(failed[0]), _cl(failed[0]) or state.orders.sl_cloid)
         warnings.append("overlay stale SL not fully canceled; skip new entry")
         return False
-    state.orders.sl_oid = None
-    state.orders.sl_cloid = None
+    _set_sl(state, None, None)
     return True
 
 
 def _maintain_entry(config: dict[str, Any], overlay_cfg: dict[str, Any], client: Any, symbol: str,
-                    state: OverlayBotState, snapshot: Any, open_orders: list[dict[str, Any]],
+                    state: OverlayBotState, open_orders: list[dict[str, Any]],
                     shared_btc: float, btc_price: float, last_price: float, now_ms: int,
                     warnings: list[str], actions: list[str], *, live: bool) -> None:
     params = _params(overlay_cfg)
     want_px = desired_entry_px(state.leg.anchor, params.drop_trigger)
     order_px, gapped = _entry_rest_px(want_px, last_price)
-    want_size, want_notional, _target_notional = _desired_entry_size(
-        config, overlay_cfg, snapshot, shared_btc, btc_price, order_px, client, symbol, warnings,
+    want_size, _want_notional, _target_notional = _desired_entry_size(
+        overlay_cfg, shared_btc, btc_price, order_px, client, symbol,
     )
     min_notional = _min_notional(config)
     if want_size <= 0 or want_size * order_px < min_notional:
@@ -637,8 +716,7 @@ def _maintain_tp_sl(config: dict[str, Any], overlay_cfg: dict[str, Any], client:
     cloid = _cloid("s", now_ms)
     try:
         new_oid, new_cloid = _place_sl(client, symbol, leg.contracts_remaining, want_sl_px, cloid)
-        state.orders.sl_oid = new_oid
-        state.orders.sl_cloid = new_cloid
+        _set_sl(state, new_oid, new_cloid)
         actions.append(f"sl_place:{leg.contracts_remaining:.8f}")
     except Exception as exc:
         if old_oid is not None:
@@ -698,15 +776,12 @@ def overlay_intent(config: dict[str, Any], state: OverlayBotState, btc_snapshot:
         epx = desired_entry_px(state.leg.anchor, params.drop_trigger)
         local_warnings: list[str] = []
         size, notional, target = _desired_entry_size(
-            config,
             overlay_cfg,
-            eth_snapshot,
             float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0),
             btc_price,
             epx,
             client,
             symbol,
-            local_warnings,
         )
         risk = _entry_risk_gate(
             config,
@@ -753,9 +828,6 @@ def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
     symbol = str(overlay_cfg.get("symbol") or "ETH")
     btc_symbol = str((config.get("strategy") or {}).get("symbol") or execution.get("perp_symbol") or "BTC")
     params = _params(overlay_cfg)
-    maker_fee = _f(overlay_cfg.get("maker_fee"), 0.0002)
-    taker_fee = _f(overlay_cfg.get("taker_fee"), 0.0005)
-    sl_slip = _f(overlay_cfg.get("sl_slip"), 0.0005)
     actions: list[str] = []
     warnings: list[str] = []
     loaded_state = store.load()
@@ -814,7 +886,7 @@ def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
 
     proceed = _reconcile_fills(
         account, client, symbol, state, params, overlay_snapshot, open_orders,
-        eth_price, maker_fee, taker_fee, sl_slip, warnings, actions,
+        eth_price, now_ms, warnings, actions,
     )
     if not proceed:
         _save(store, state, now_ms)
@@ -824,17 +896,13 @@ def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
         on_anchor_update(state.leg, eth_price)
         want_px = desired_entry_px(state.leg.anchor, params.drop_trigger)
         order_px, _gapped = _entry_rest_px(want_px, eth_price)
-        sizing_warnings: list[str] = []
         _size, order_notional, _target = _desired_entry_size(
-            config,
             overlay_cfg,
-            overlay_snapshot,
             float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0),
             btc_price,
             order_px,
             client,
             symbol,
-            sizing_warnings,
         )
         risk_gate = _entry_risk_gate(
             config,
@@ -845,7 +913,6 @@ def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
             order_notional=order_notional,
             heartbeat=heartbeat,
         )
-        warnings.extend(sizing_warnings)
         if heartbeat_reasons or not risk_gate.allowed:
             warnings.extend(risk_gate.reasons)
             _cancel_entry_orders(client, symbol, state, open_orders, warnings, actions)
@@ -870,7 +937,7 @@ def maintain_overlay(config: dict[str, Any], client: Any, account: Any,
             )
         if _cancel_flat_stale_sl(client, symbol, state, open_orders, warnings, actions):
             _maintain_entry(
-                config, overlay_cfg, client, symbol, state, overlay_snapshot, open_orders,
+                config, overlay_cfg, client, symbol, state, open_orders,
                 float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0), btc_price, eth_price, now_ms,
                 warnings, actions, live=live,
             )
@@ -942,11 +1009,7 @@ def run_once(config_path: str = str(ROOT / "configs" / "config.yaml"), *, execut
                     entry_px=float(getattr(snap, "perp_long_entry", 0.0) or 0.0),
                     upl_usd=float(getattr(snap, "perp_upl", 0.0) or 0.0),
                     account_mode=str(getattr(snap, "account_mode", "") or ""),
-                    account_ratio=(
-                        getattr(snap, "portfolio_margin_ratio", None)
-                        if str(getattr(snap, "account_mode", "") or "") == "portfolio_margin"
-                        else getattr(snap, "unified_account_ratio", None)
-                    ),
+                    account_ratio=getattr(snap, "unified_account_ratio", None),
                 )
         except Exception:
             pass

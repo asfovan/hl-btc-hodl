@@ -3,7 +3,6 @@ execution:
   execution_target: mainnet
   # committed production profile hard-lock；测试/研究配置可省略。
   production_lock: true
-  expected_account_mode: unified
   env_path: configs/.env.mainnet
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
@@ -27,17 +26,12 @@ strategy:
   tp_pct: 4.0
   sl_pct: 3.0
   naked_stop_pct: 5.0
-  long_overlay_mult: 1.0
-  # 盘中 stop 先 reduce-only 平 LONG，split watcher 确认 filled 后补齐 SHORT。
-  naked_stop_intrabar: true
-  # This repo intentionally does not run constant-leverage rebalance.
-  rebalance_enabled: false
+  # unhedge_2x 固有语义：盘中 stop 先 reduce-only 平 LONG，split watcher 确认 filled 后补齐 SHORT。
   overlay:
     # 用户批准当前 NAV 进行真实小资金灰度；仓位仍由 0.10 × UBTC 市值动态决定。
     enable: true
     symbol: ETH
     account_scope: main
-    margin_mode: cross
     require_main_engine: true
     main_engine_max_age_seconds: 1200
     allow_entry_when_hedged: false
@@ -48,15 +42,7 @@ strategy:
     tp_splits: [0.50, 0.25, 0.25]
     leverage: 5
     sizing_basis: btc_spot_market_value
-    # 0 = 不设绝对 USD 上限；仓位严格按 mult × UBTC × BTC 市价动态伸缩。
-    max_order_notional_usd: 0
-    max_position_notional_usd: 0
     min_operational_buffer_usd: 10.0
-    max_unified_account_ratio_for_entry: 0.70
-    max_portfolio_margin_ratio_for_entry: 0.70
-    maker_fee: 0.0002
-    taker_fee: 0.0005
-    sl_slip: 0.0005
     state_path: data/eth_overlay_state.json
     nav_store: data/eth_overlay_nav.jsonl
 
@@ -64,6 +50,8 @@ risk:
   # 仅供显式修复缺失 LONG；常态生产关闭，状态切换本身会建仓。
   reconcile_overlay: false
   max_debt_ratio: 0.60
+  # ETH Overlay 仅允许 unified 账户；新入场时维护保证金占真实 USDC 的比例上限。
+  max_overlay_entry_account_ratio: 0.70
   min_notional_usd: 10.0
   # live 买 BTC 前预留占 NAV 的此比例 USDC,作下一次 short hedge 保证金垫。
   # reserve_usd = usdc_reserve_ratio * NAV; 可买 USDC = free*0.999 - reserve_usd。

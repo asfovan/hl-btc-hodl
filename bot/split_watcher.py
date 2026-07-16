@@ -108,8 +108,6 @@ def watch_split_once(
         return _result("skipped", "not_live")
     if _variant(config) != VARIANT_UNHEDGE_2X:
         return _result("skipped", "variant_not_unhedge_2x")
-    if not strat.get("naked_stop_intrabar", False):
-        return _result("skipped", "feature_disabled")
     if account is None:
         return _result("skipped", "missing_account")
 

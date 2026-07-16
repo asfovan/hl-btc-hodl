@@ -33,9 +33,20 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(execution, dict) or not isinstance(strategy, dict) or not isinstance(risk, dict):
         raise ValueError("execution and strategy must be mappings; risk must be a mapping when present")
 
-    for key in ("max_order_btc", "reconcile_overlay", "slip", "perp_fee", "spot_fee"):
+    for key in (
+        "max_order_btc",
+        "reconcile_overlay",
+        "slip",
+        "perp_fee",
+        "spot_fee",
+        "expected_account_mode",
+    ):
         if key in execution:
             raise ValueError(f"execution.{key} 已废弃")
+
+    for key in ("long_overlay_mult", "naked_stop_intrabar", "rebalance_enabled"):
+        if key in strategy:
+            raise ValueError(f"strategy.{key} 已废弃")
 
     target = str(execution.get("execution_target") or "")
     if target not in {"none", "report_only", "mainnet"}:
@@ -43,10 +54,6 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     variant = str(strategy.get("variant") or "base")
     if variant not in {"base", "unhedge_2x"}:
         raise ValueError(f"invalid strategy.variant={variant!r}")
-    if not isinstance(strategy.get("naked_stop_intrabar", False), bool):
-        raise ValueError("strategy.naked_stop_intrabar must be boolean")
-    if variant == "base" and strategy.get("naked_stop_intrabar", False):
-        raise ValueError("base requires strategy.naked_stop_intrabar=false")
     if not isinstance(risk.get("reconcile_overlay", False), bool):
         raise ValueError("risk.reconcile_overlay must be boolean")
 
@@ -54,18 +61,32 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         value = _number(strategy.get(key, default), f"strategy.{key}", low=0.0, high=100.0)
         if value <= 0:
             raise ValueError(f"strategy.{key} must be > 0")
-    _number(strategy.get("long_overlay_mult", 1.0), "strategy.long_overlay_mult", low=0.0, high=10.0)
     if "leverage" in execution:
         _number(execution.get("leverage"), "execution.leverage", low=1.0, high=50.0)
-    expected_account_mode = str(execution.get("expected_account_mode") or "unified")
-    if expected_account_mode not in {"unified", "portfolio_margin"}:
-        raise ValueError(f"invalid execution.expected_account_mode={expected_account_mode!r}")
     _number(risk.get("min_notional_usd", 0.0), "risk.min_notional_usd", low=0.0)
     _number(risk.get("usdc_reserve_ratio", 0.0), "risk.usdc_reserve_ratio", low=0.0, high=1.0)
+    overlay_account_ratio = _number(
+        risk.get("max_overlay_entry_account_ratio", 0.70),
+        "risk.max_overlay_entry_account_ratio",
+        low=0.0,
+        high=1.0,
+    )
 
     overlay = strategy.get("overlay") or {}
     if not isinstance(overlay, dict):
         raise ValueError("strategy.overlay must be a mapping")
+    for key in (
+        "margin_mode",
+        "max_order_notional_usd",
+        "max_position_notional_usd",
+        "max_unified_account_ratio_for_entry",
+        "max_portfolio_margin_ratio_for_entry",
+        "maker_fee",
+        "taker_fee",
+        "sl_slip",
+    ):
+        if key in overlay:
+            raise ValueError(f"strategy.overlay.{key} 已废弃")
     if not isinstance(overlay.get("enable", False), bool):
         raise ValueError("strategy.overlay.enable must be boolean")
     if not isinstance(overlay.get("require_main_engine", True), bool):
@@ -82,35 +103,11 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     mult = _number(overlay.get("mult", 0.10), "strategy.overlay.mult", low=0.000001, high=10.0)
     sl = _number(overlay.get("sl", 0.05), "strategy.overlay.sl", low=0.0, high=0.999999)
     _number(overlay.get("leverage", 5), "strategy.overlay.leverage", low=1.0, high=50.0)
-    max_order_notional = _number(
-        overlay.get("max_order_notional_usd", 0.0),
-        "strategy.overlay.max_order_notional_usd",
-        low=0.0,
-    )
-    max_position_notional = _number(
-        overlay.get("max_position_notional_usd", 0.0),
-        "strategy.overlay.max_position_notional_usd",
-        low=0.0,
-    )
     _number(overlay.get("min_operational_buffer_usd", 10.0), "strategy.overlay.min_operational_buffer_usd", low=0.0)
-    _number(
-        overlay.get("max_unified_account_ratio_for_entry", 0.70),
-        "strategy.overlay.max_unified_account_ratio_for_entry",
-        low=0.0,
-        high=1.0,
-    )
-    _number(
-        overlay.get("max_portfolio_margin_ratio_for_entry", 0.70),
-        "strategy.overlay.max_portfolio_margin_ratio_for_entry",
-        low=0.0,
-        high=0.95,
-    )
     if str(overlay.get("symbol") or "ETH") != "ETH":
         raise ValueError("strategy.overlay.symbol must be ETH")
     if str(overlay.get("account_scope") or "main") != "main":
         raise ValueError("strategy.overlay.account_scope must be main")
-    if str(overlay.get("margin_mode") or "cross") != "cross":
-        raise ValueError("strategy.overlay.margin_mode must be cross")
     if str(overlay.get("sizing_basis") or "btc_spot_market_value") != "btc_spot_market_value":
         raise ValueError("strategy.overlay.sizing_basis must be btc_spot_market_value")
     ladder = overlay.get("tp_ladder", [1.0, 1.5, 2.0])
@@ -124,8 +121,6 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     if overlay.get("enable", False):
         if not overlay.get("require_main_engine", True):
             raise ValueError("enabled overlay requires strategy.overlay.require_main_engine=true")
-        if max_order_notional > 0 and max_position_notional > 0 and max_order_notional > max_position_notional:
-            raise ValueError("overlay max_order_notional_usd cannot exceed max_position_notional_usd")
 
     if "production_lock" in execution and not isinstance(execution.get("production_lock"), bool):
         raise ValueError("execution.production_lock must be boolean")
@@ -137,20 +132,17 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
             "strategy.tp_pct": (float(strategy["tp_pct"]), 4.0),
             "strategy.sl_pct": (float(strategy["sl_pct"]), 3.0),
             "strategy.naked_stop_pct": (float(strategy["naked_stop_pct"]), 5.0),
-            "strategy.naked_stop_intrabar": (strategy.get("naked_stop_intrabar"), True),
             "risk.reconcile_overlay": (risk.get("reconcile_overlay", False), False),
+            "risk.max_overlay_entry_account_ratio": (overlay_account_ratio, 0.70),
             "strategy.overlay.enable": (overlay.get("enable", False), True),
             "strategy.overlay.symbol": (str(overlay.get("symbol") or "ETH"), "ETH"),
             "strategy.overlay.account_scope": (str(overlay.get("account_scope") or "main"), "main"),
-            "strategy.overlay.margin_mode": (str(overlay.get("margin_mode") or "cross"), "cross"),
             "strategy.overlay.drop_trigger": (drop, 0.10),
             "strategy.overlay.mult": (mult, 0.10),
             "strategy.overlay.sl": (sl, 0.05),
             "strategy.overlay.allow_entry_when_hedged": (overlay.get("allow_entry_when_hedged", False), False),
             "strategy.overlay.require_main_engine": (overlay.get("require_main_engine", True), True),
             "strategy.overlay.leverage": (float(overlay.get("leverage", 5)), 5.0),
-            "strategy.overlay.max_order_notional_usd": (max_order_notional, 0.0),
-            "strategy.overlay.max_position_notional_usd": (max_position_notional, 0.0),
         }
         for name, (actual, expected) in locked.items():
             if actual != expected:

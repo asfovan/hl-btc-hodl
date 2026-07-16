@@ -9,13 +9,13 @@
 - `NAKED_LONG`：持 UBTC 现货，并持有与现货等额的 BTC 永续 LONG；SHORT=0。
 - `HEDGED`：保留 UBTC 现货，并持有与现货等额的 BTC 永续 SHORT；LONG=0。
 - 现货永不因状态切换卖出；平 LONG 或平 SHORT 后都按交易所真实 free USDC 在保留保证金后买入 UBTC。
-- `naked_stop_intrabar=true`；reduce-only stop 先平 LONG，split watcher 仅在真实 LONG=0 且 stop 终态确认 filled 后补齐 SHORT。
+- `unhedge_2x` 固有启用盘中 naked stop；reduce-only stop 先平 LONG，split watcher 仅在真实 LONG=0 且 stop 终态确认 filled 后补齐 SHORT。
 - `risk.reconcile_overlay` 生产常态必须为 `false`；仅在明确的缺失 LONG 修复窗口中临时启用，修复后立即恢复 `false`。
 - ETH Overlay 已获准在当前 NAV 上进行同主账户小资金灰度：只能使用 `ETH` perp、cross margin 与主账户凭据；
-  禁止独立子账户/独立 env/BTC Overlay 路径。仓位严格为 `0.10 × UBTC数量 × BTC市价`，两个绝对
-  notional cap 固定为 0（语义=不限制），不得用固定 USD cap 截断 SPOT BTC 驱动的真实 sizing。
+  禁止独立子账户/独立 env/BTC Overlay 路径。仓位严格为 `0.10 × UBTC数量 × BTC市价`，不得用固定
+  USD cap 截断 SPOT BTC 驱动的真实 sizing。
 - ETH 新 entry 必须同时满足：专用 heartbeat 新鲜、BTC=`NAKED_LONG`、`new_risk_allowed=true`、
-  unified 账户模式与 ratio 正常、可用 USDC 足以覆盖 ETH 5x 初始保证金 + `$10` 运行缓冲。
+  unified 账户模式且真实 ratio≤`risk.max_overlay_entry_account_ratio=0.70`、可用 USDC 足以覆盖 ETH 5x 初始保证金 + `$10` 运行缓冲。
   canonical unhedge_2x LONG 的当前保证金在平多后释放给下一次 BTC full-short，不可重复预留两次。
   已有 ETH LONG 在门失效时只维护 reduce-only TP/SL，不自动砍仓。
 - 信号计算使用 UTC 1D 日线；UI、Telegram 和人工阅读时间显示使用 HKT/UTC+8。不得把显示时区反向写入信号日界。
@@ -44,7 +44,7 @@
   防止 55 秒 watcher 跨分钟占锁；共享锁是第二层保护。
 - no_agent 只读日报任务：`a797c93f27ad`。
 - 主引擎推荐 cron：`1,16,31,46 * * * *`，命令必须包含主引擎的 `--execute` 第二闸。
-- split watcher 必须同时满足 `variant=unhedge_2x`、`naked_stop_intrabar=true` 和 CLI `--execute` 才可执行。
+- split watcher 必须同时满足 `variant=unhedge_2x` 和 CLI `--execute` 才可执行。
 - ETH Overlay watcher 已获准用于小资金灰度；live 必须通过专用主引擎 heartbeat、
   `NAKED_LONG` 状态门、同账户保证金门，并与主引擎共用账户变更锁。heartbeat 失效时 FLAT 撤 entry，
   已有 LONG 只维护 reduce-only TP/SL。
@@ -62,6 +62,8 @@ BTC LONG=0、SHORT≈UBTC；ETH 只能为 flat 或 Overlay LONG，ETH SHORT 永�
 - production lock 下，下单后必须重读交易所真仓并满足目标状态才可提交 FSM；部分成交只补真实缺口，最终不满足即失败。
 - HEDGE/split 的 `hedge_entry/hedge_low` 只认确认快照中的真实 SHORT 平均开仓价；UNHEDGE 的 `naked_entry` 只认平 SHORT 成交的加权均价。
 - production lock 下缺失或非法成交价必须失败且不保存 FSM；report-only 只可用当前市价展示预估。
+- ETH Overlay 累计损益只认 bot-owned OID 的真实 `closedPnl - fee`；仓位变化缺少匹配 fill 或成交字段非法时等待，
+  不得按当前价格猜测 TP/SL 归因。
 - 本地 FSM 与真仓冲突时 fail-closed；日报仅报告，不自动把异常仓位“解释”为合法状态。
 - 未知 stop 终态不是 filled。不得因订单消失或价格位置推断已触发并制造新空仓。
 

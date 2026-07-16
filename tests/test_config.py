@@ -21,10 +21,14 @@ def _production() -> dict:
             "tp_pct": 4.0,
             "sl_pct": 3.0,
             "naked_stop_pct": 5.0,
-            "naked_stop_intrabar": True,
             "overlay": {"enable": True},
         },
-        "risk": {"reconcile_overlay": False, "min_notional_usd": 10.0, "usdc_reserve_ratio": 0.2},
+        "risk": {
+            "reconcile_overlay": False,
+            "min_notional_usd": 10.0,
+            "usdc_reserve_ratio": 0.2,
+            "max_overlay_entry_account_ratio": 0.70,
+        },
     }
 
 
@@ -39,19 +43,22 @@ def test_production_profile_accepts_locked_unhedge_split() -> None:
         ("strategy", "variant", "base"),
         ("strategy", "base", "1h"),
         ("strategy", "ema_timeframe", "4h"),
-        ("strategy", "naked_stop_intrabar", False),
         ("strategy", "overlay", {"enable": False}),
         ("risk", "reconcile_overlay", True),
+        ("risk", "max_overlay_entry_account_ratio", 0.71),
     ],
 )
 def test_production_lock_rejects_strategy_drift(section: str, key: str, value) -> None:
     cfg = copy.deepcopy(_production())
     cfg[section][key] = value
-    with pytest.raises(ValueError, match="production-locked|base requires"):
+    with pytest.raises(ValueError, match="production-locked"):
         validate_config(cfg)
 
 
-@pytest.mark.parametrize("key", ["max_order_btc", "reconcile_overlay", "slip", "perp_fee", "spot_fee"])
+@pytest.mark.parametrize(
+    "key",
+    ["max_order_btc", "reconcile_overlay", "slip", "perp_fee", "spot_fee", "expected_account_mode"],
+)
 def test_deprecated_execution_fields_are_explicitly_rejected(key: str) -> None:
     cfg = copy.deepcopy(_production())
     cfg["execution"][key] = False if key == "reconcile_overlay" else 0.1
@@ -73,3 +80,31 @@ def test_research_overlay_accepts_spot_driven_sizing_without_absolute_caps() -> 
         "strategy": {"overlay": {"enable": True, "require_main_engine": True}},
     }
     assert validate_config(cfg) is cfg
+
+
+@pytest.mark.parametrize("key", ["long_overlay_mult", "naked_stop_intrabar", "rebalance_enabled"])
+def test_deprecated_strategy_fields_are_explicitly_rejected(key: str) -> None:
+    cfg = copy.deepcopy(_production())
+    cfg["strategy"][key] = True
+    with pytest.raises(ValueError, match=rf"strategy\.{key} 已废弃"):
+        validate_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "margin_mode",
+        "max_order_notional_usd",
+        "max_position_notional_usd",
+        "max_unified_account_ratio_for_entry",
+        "max_portfolio_margin_ratio_for_entry",
+        "maker_fee",
+        "taker_fee",
+        "sl_slip",
+    ],
+)
+def test_deprecated_overlay_fields_are_explicitly_rejected(key: str) -> None:
+    cfg = copy.deepcopy(_production())
+    cfg["strategy"]["overlay"][key] = 0.1
+    with pytest.raises(ValueError, match=rf"strategy\.overlay\.{key} 已废弃"):
+        validate_config(cfg)

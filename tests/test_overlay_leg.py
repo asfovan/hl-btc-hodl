@@ -24,7 +24,6 @@ class Snap:
     equity_usd: float = 10_000.0
     account_mode: str = "unified"
     unified_account_ratio: float | None = 0.01
-    portfolio_margin_ratio: float | None = None
 
 
 class FakeInfo:
@@ -78,11 +77,12 @@ class FakeClient:
 
 class FakeAccount:
     def __init__(self, eth_snap: Snap, *, btc_snap: Snap | None = None, orders=None,
-                 statuses=None, fail_snapshot: bool = False) -> None:
+                 statuses=None, fills=None, fail_snapshot: bool = False) -> None:
         self.eth_snap = eth_snap
         self.btc_snap = btc_snap or Snap()
         self.orders = list(orders or [])
         self.statuses = statuses or {}
+        self.fills = list(fills or [])
         self.fail_snapshot = fail_snapshot
         self.status_calls: list[int] = []
         self.snapshot_many_calls = 0
@@ -108,6 +108,12 @@ class FakeAccount:
             raise value
         return value
 
+    def user_fills(self, *, start_time: int, end_time: int):
+        return [
+            row for row in self.fills
+            if int(row.get("time") or 0) >= start_time and int(row.get("time") or 0) <= end_time
+        ]
+
 
 class Signal:
     def __init__(self, last_price: float) -> None:
@@ -124,11 +130,10 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
         "execution": {
             "execution_target": "mainnet",
             "perp_symbol": "BTC",
-            "expected_account_mode": "unified",
             "leverage": 10,
             "main_heartbeat_path": str(tmp_path / "main_heartbeat.json"),
         },
-        "risk": {"min_notional_usd": 10.0},
+        "risk": {"min_notional_usd": 10.0, "max_overlay_entry_account_ratio": 0.70},
         "strategy": {
             "variant": "unhedge_2x",
             "symbol": "BTC",
@@ -136,7 +141,6 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
                 "enable": enable,
                 "symbol": "ETH",
                 "account_scope": "main",
-                "margin_mode": "cross",
                 "require_main_engine": True,
                 "main_engine_max_age_seconds": 1200,
                 "allow_entry_when_hedged": False,
@@ -147,11 +151,7 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
                 "tp_splits": [0.5, 0.25, 0.25],
                 "leverage": 5,
                 "sizing_basis": "btc_spot_market_value",
-                "max_order_notional_usd": 0.0,
-                "max_position_notional_usd": 0.0,
                 "min_operational_buffer_usd": 10.0,
-                "max_unified_account_ratio_for_entry": 0.70,
-                "max_portfolio_margin_ratio_for_entry": 0.70,
                 "state_path": str(tmp_path / "eth_overlay_state.json"),
                 "nav_store": str(tmp_path / "eth_overlay_nav.jsonl"),
             },
@@ -177,7 +177,7 @@ def _heartbeat(cfg: dict[str, Any], now_ms: int, *, state: str = "NAKED_LONG",
 
 
 def _account(*, eth: Snap | None = None, spot_btc: float = 0.1,
-             available: float = 10_000.0, orders=None, statuses=None,
+             available: float = 10_000.0, orders=None, statuses=None, fills=None,
              fail_snapshot: bool = False) -> FakeAccount:
     btc = Snap(
         spot_btc=spot_btc,
@@ -190,6 +190,7 @@ def _account(*, eth: Snap | None = None, spot_btc: float = 0.1,
         btc_snap=btc,
         orders=orders,
         statuses=statuses,
+        fills=fills,
         fail_snapshot=fail_snapshot,
     )
 
@@ -197,6 +198,21 @@ def _account(*, eth: Snap | None = None, spot_btc: float = 0.1,
 def _owned_cloid(slot: str, tail: str = "0") -> str:
     slot_hex = {"e": "65", "t0": "30", "t1": "31", "t2": "32", "s": "73"}[slot]
     return "0x484f444c455448" + slot_hex + tail * 16
+
+
+def _fill(oid: int, size: float, price: float, *, tid: int, closed_pnl: float = 0.0,
+          fee: float = 0.1, time_ms: int = 1000, fee_token: str = "USDC") -> dict[str, Any]:
+    return {
+        "coin": "ETH",
+        "oid": oid,
+        "tid": tid,
+        "time": time_ms,
+        "px": str(price),
+        "sz": str(size),
+        "closedPnl": str(closed_pnl),
+        "fee": str(fee),
+        "feeToken": fee_token,
+    }
 
 
 def _seed_long(store: OverlayStateStore, *, sl_oid=9, remaining=0.30) -> None:
@@ -270,8 +286,15 @@ def test_entry_fill_places_eth_tp_and_sl(tmp_path) -> None:
     cfg = _config(tmp_path)
     _heartbeat(cfg, 1000)
     store = _store(cfg)
+    state = OverlayBotState.fresh(2000.0, now_ms=1)
+    state.orders.entry_oid = 7
+    state.orders.entry_cloid = _owned_cloid("e")
+    store.save(state)
     client = FakeClient()
-    account = _account(eth=Snap(perp_long_qty=0.30, perp_long_entry=1800.0))
+    account = _account(
+        eth=Snap(perp_long_qty=0.30, perp_long_entry=1800.0),
+        fills=[_fill(7, 0.30, 1800.0, tid=70, fee=0.12)],
+    )
     res = maintain_overlay(
         cfg, client, account, store,
         eth_price=1800.0, btc_price=60_000.0, now_ms=1000, live=True,
@@ -283,9 +306,10 @@ def test_entry_fill_places_eth_tp_and_sl(tmp_path) -> None:
     assert state.leg.state.value == "LONG"
     assert state.leg.contracts_remaining == 0.30
     assert state.orders.sl_oid is not None
+    assert state.realized_usd == -0.12
 
 
-def test_healthy_flat_places_capped_eth_cross_entry(tmp_path) -> None:
+def test_healthy_flat_places_spot_sized_eth_cross_entry(tmp_path) -> None:
     cfg = _config(tmp_path)
     _heartbeat(cfg, 1000)
     client = FakeClient()
@@ -347,6 +371,21 @@ def test_unified_reserve_shortfall_cancels_entry(tmp_path) -> None:
     assert any("reserve shortfall" in warning for warning in res.warnings)
 
 
+def test_unified_account_ratio_above_risk_limit_forbids_entry(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    _heartbeat(cfg, 1000)
+    btc = Snap(spot_btc=0.1, unified_account_ratio=0.71)
+    account = FakeAccount(Snap(), btc_snap=btc)
+
+    res = maintain_overlay(
+        cfg, FakeClient(), account, _store(cfg),
+        eth_price=2000.0, btc_price=60_000.0, now_ms=1000, live=True,
+    )
+
+    assert res.status == "frozen"
+    assert any("unified account ratio too high" in warning for warning in res.warnings)
+
+
 def test_canonical_unhedge_long_releases_next_short_margin_reserve(tmp_path) -> None:
     cfg = _config(tmp_path)
     btc = Snap(
@@ -370,19 +409,18 @@ def test_canonical_unhedge_long_releases_next_short_margin_reserve(tmp_path) -> 
     assert gate.allowed is True
 
 
-def test_pm_ratio_missing_is_fail_closed_for_entry(tmp_path) -> None:
+def test_non_unified_mode_is_fail_closed_for_entry(tmp_path) -> None:
     cfg = _config(tmp_path)
-    cfg["execution"]["expected_account_mode"] = "portfolio_margin"
     _heartbeat(cfg, 1000, mode="portfolio_margin")
-    btc = Snap(spot_btc=0.1, account_mode="portfolio_margin", portfolio_margin_ratio=None)
-    eth = Snap(account_mode="portfolio_margin", portfolio_margin_ratio=None)
+    btc = Snap(spot_btc=0.1, account_mode="portfolio_margin")
+    eth = Snap(account_mode="portfolio_margin")
     account = FakeAccount(eth, btc_snap=btc)
     res = maintain_overlay(
         cfg, FakeClient(), account, _store(cfg),
         eth_price=2000.0, btc_price=60_000.0, now_ms=1000, live=True,
     )
     assert res.status == "frozen"
-    assert any("portfolio margin ratio unavailable" in warning for warning in res.warnings)
+    assert any("account mode mismatch" in warning for warning in res.warnings)
 
 
 def test_partial_tp_replaces_sl_size_anchor_new_first(tmp_path) -> None:
@@ -394,7 +432,11 @@ def test_partial_tp_replaces_sl_size_anchor_new_first(tmp_path) -> None:
     res = maintain_overlay(
         cfg,
         client,
-        _account(eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0), orders=[_sl_order(9)]),
+        _account(
+            eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0),
+            orders=[_sl_order(9)],
+            fills=[_fill(1, 0.06, 1980.0, tid=1, closed_pnl=10.8, fee=0.02, time_ms=2000)],
+        ),
         store,
         eth_price=1980.0,
         btc_price=60_000.0,
@@ -416,7 +458,11 @@ def test_sl_place_failure_keeps_old_anchor(tmp_path) -> None:
     res = maintain_overlay(
         cfg,
         client,
-        _account(eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0), orders=[_sl_order(9)]),
+        _account(
+            eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0),
+            orders=[_sl_order(9)],
+            fills=[_fill(1, 0.06, 1980.0, tid=1, closed_pnl=10.8, fee=0.02, time_ms=2000)],
+        ),
         store,
         eth_price=1980.0,
         btc_price=60_000.0,
@@ -469,14 +515,18 @@ def test_full_close_filled_sl_resets(tmp_path) -> None:
     _heartbeat(cfg, 2000)
     store = _store(cfg)
     _seed_long(store)
-    account = _account(eth=Snap(perp_long_qty=0.0), statuses={9: {"status": "filled"}})
+    account = _account(
+        eth=Snap(perp_long_qty=0.0),
+        fills=[_fill(9, 0.30, 1705.0, tid=9, closed_pnl=-28.5, fee=0.15, time_ms=2000)],
+    )
     res = maintain_overlay(
         cfg, FakeClient(), account, store,
         eth_price=1700.0, btc_price=60_000.0, now_ms=2000, live=True,
     )
-    assert "sl_fill" in res.actions
+    assert any(action.startswith("sl_fill:") for action in res.actions)
     assert store.load().leg.state.value == "FLAT"
     assert store.load().leg.anchor == 1700.0
+    assert abs(store.load().realized_usd + 28.65) < 1e-12
 
 
 def test_full_close_unknown_status_waits_without_reset(tmp_path) -> None:
@@ -490,6 +540,63 @@ def test_full_close_unknown_status_waits_without_reset(tmp_path) -> None:
     )
     assert res.status == "waiting"
     assert store.load().leg.state.value == "LONG"
+
+
+def test_full_close_owned_tp_uses_real_pnl_and_resets(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    _heartbeat(cfg, 2000)
+    store = _store(cfg)
+    _seed_long(store, sl_oid=None)
+    fills = [
+        _fill(1, 0.15, 1872.0, tid=11, closed_pnl=10.8, fee=0.03, time_ms=1900),
+        _fill(2, 0.075, 1908.0, tid=12, closed_pnl=8.1, fee=0.02, time_ms=1950),
+        _fill(3, 0.075, 1944.0, tid=13, closed_pnl=10.8, fee=0.02, time_ms=2000),
+    ]
+
+    res = maintain_overlay(
+        cfg,
+        FakeClient(),
+        _account(eth=Snap(perp_long_qty=0.0), fills=fills),
+        store,
+        eth_price=1950.0,
+        btc_price=60_000.0,
+        now_ms=2000,
+        live=True,
+    )
+
+    assert res.status == "ok"
+    assert any(action.startswith("tp3_fill:") for action in res.actions)
+    assert store.load().leg.state.value == "FLAT"
+    assert abs(store.load().realized_usd - 29.63) < 1e-12
+
+
+def test_owned_entry_fill_without_real_entry_price_waits(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    _heartbeat(cfg, 1000)
+    store = _store(cfg)
+    state = OverlayBotState.fresh(2000.0, now_ms=1)
+    state.orders.entry_oid = 7
+    state.orders.entry_cloid = _owned_cloid("e")
+    store.save(state)
+
+    res = maintain_overlay(
+        cfg,
+        FakeClient(),
+        _account(
+            eth=Snap(perp_long_qty=0.30, perp_long_entry=0.0),
+            fills=[_fill(7, 0.30, 1800.0, tid=70, fee=0.12)],
+        ),
+        store,
+        eth_price=1800.0,
+        btc_price=60_000.0,
+        now_ms=1000,
+        live=True,
+    )
+
+    assert res.status == "waiting"
+    assert store.load().leg.state.value == "FLAT"
+    assert store.load().realized_usd == 0.0
+    assert any("invalid real ETH entry price" in warning for warning in res.warnings)
 
 
 def test_short_position_freezes(tmp_path) -> None:
@@ -534,7 +641,7 @@ def test_run_once_dry_uses_one_injected_account_and_eth_signal(tmp_path) -> None
     assert not Path(cfg["strategy"]["overlay"]["state_path"]).exists()
 
 
-def test_full_close_without_sl_anchor_price_below_entry_books_sl(tmp_path) -> None:
+def test_full_close_without_owned_fill_waits_below_entry(tmp_path) -> None:
     cfg = _config(tmp_path)
     _heartbeat(cfg, 5000)
     store = _store(cfg)
@@ -544,14 +651,14 @@ def test_full_close_without_sl_anchor_price_below_entry_books_sl(tmp_path) -> No
         cfg, FakeClient(), account, store,
         eth_price=1700.0, btc_price=60_000.0, now_ms=5000, live=True,
     )
-    assert res.status == "ok"
-    assert "sl_fill" in res.actions
-    assert any("price-heuristic" in w for w in res.warnings)
-    assert store.load().leg.state.value == "FLAT"
+    assert res.status == "waiting"
+    assert "sl_fill" not in res.actions
+    assert any("matching owned fills" in w for w in res.warnings)
+    assert store.load().leg.state.value == "LONG"
     assert account.status_calls == []
 
 
-def test_full_close_without_sl_anchor_price_above_entry_books_tp(tmp_path) -> None:
+def test_full_close_without_owned_fill_waits_above_entry(tmp_path) -> None:
     cfg = _config(tmp_path)
     _heartbeat(cfg, 5000)
     store = _store(cfg)
@@ -560,7 +667,57 @@ def test_full_close_without_sl_anchor_price_above_entry_books_tp(tmp_path) -> No
         cfg, FakeClient(), _account(eth=Snap(perp_long_qty=0.0)), store,
         eth_price=1990.0, btc_price=60_000.0, now_ms=5000, live=True,
     )
-    assert res.status == "ok"
+    assert res.status == "waiting"
     assert "sl_fill" not in res.actions
-    assert any(a.startswith("tp") for a in res.actions)
-    assert store.load().leg.state.value == "FLAT"
+    assert not any(a.startswith("tp") for a in res.actions)
+    assert store.load().leg.state.value == "LONG"
+
+
+def test_real_fill_accounting_is_deduplicated(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    _heartbeat(cfg, 2000)
+    store = _store(cfg)
+    _seed_long(store)
+    fill = _fill(1, 0.06, 1980.0, tid=123, closed_pnl=10.8, fee=0.02, time_ms=2000)
+    account = _account(
+        eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0),
+        fills=[fill, dict(fill)],
+    )
+
+    maintain_overlay(
+        cfg, FakeClient(), account, store,
+        eth_price=1980.0, btc_price=60_000.0, now_ms=2000, live=True,
+    )
+    first = store.load().realized_usd
+    maintain_overlay(
+        cfg, FakeClient(), account, store,
+        eth_price=1980.0, btc_price=60_000.0, now_ms=2001, live=True,
+    )
+
+    assert abs(first - 10.78) < 1e-12
+    assert store.load().realized_usd == first
+
+
+def test_invalid_owned_fill_fee_fails_closed_without_booking(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    _heartbeat(cfg, 2000)
+    store = _store(cfg)
+    _seed_long(store)
+    bad = _fill(1, 0.06, 1980.0, tid=456, closed_pnl=10.8, fee=0.02, time_ms=2000)
+    bad.pop("fee")
+
+    res = maintain_overlay(
+        cfg,
+        FakeClient(),
+        _account(eth=Snap(perp_long_qty=0.24, perp_long_entry=1800.0), fills=[bad]),
+        store,
+        eth_price=1980.0,
+        btc_price=60_000.0,
+        now_ms=2000,
+        live=True,
+    )
+
+    assert res.status == "waiting"
+    assert store.load().leg.contracts_remaining == 0.30
+    assert store.load().realized_usd == 0.0
+    assert any("invalid owned fill" in warning for warning in res.warnings)

@@ -201,11 +201,14 @@ funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标�
 - 主账户 BTC/ETH 一次逻辑 snapshot，禁止独立子账户、独立凭据和 isolated；
 - canonical `unhedge_2x` LONG 已占用的保证金会在下一次平多后释放给 BTC SHORT；ETH entry gate 不重复预留第二份 BTC 保证金；
 - 专用 main heartbeat 只由成功 live tick 续租，GAP 立即置 `new_risk_allowed=false` 且不刷新成功时间；
-- 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、账户模式/ratio/USDC 储备通过时才允许 FLAT entry；
+- 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、真实 unified ratio 不高于
+  `risk.max_overlay_entry_account_ratio=0.70` 且 USDC 储备通过时才允许 FLAT entry；
 - heartbeat/HEDGED/储备门失效时撤 FLAT entry；已有 ETH LONG 只维护 reduce-only TP/SL；
 - ETH watcher 与 BTC 主引擎共用账户变更锁；未知/人工 ETH 订单和 ETH SHORT 均 fail-closed；
-- production lock 锁定 ETH/main/cross、`mult=0.10`、SL5、仅 NAKED 入场；两个绝对 USD cap 为 0，
-  语义是**不设固定上限**，仓位完全按 SPOT BTC 市值动态伸缩。
+- 每个 entry/TP/SL 的交易所 OID 持久化归属，累计损益只使用真实 fill 的 `closedPnl - fee`；
+  仓位变化缺少 bot-owned fill、成交字段非法或 fee token 不是 USDC 时保持等待，不按当前价格猜测归因；
+- production lock 锁定 ETH/main/cross、`mult=0.10`、SL5、仅 NAKED 入场；不提供绝对 USD cap，
+  仓位完全按 SPOT BTC 市值动态伸缩。
 
 仍待实盘裁决：
 
@@ -265,7 +268,7 @@ BTC/ETH 各使用 UTC `2021-10-01→2026-07-06` 的连续 5m K 线与 funding；
 
 ### 3.2 当前生产：`unhedge_2x split + ETH 0.10x/SL5`
 
-BTC 腿采用生产语义的盘中 `naked_stop_intrabar=true` + split 执行；ETH 仍只在 NAKED 新入场。
+BTC 腿在 `unhedge_2x` 下固定采用盘中 naked stop + split 执行；ETH 仍只在 NAKED 新入场。
 
 | 窗口 | 策略 | 币本位 | U 本位 | U-MDD | ETH腿增量 vs split | PM ratio·low |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

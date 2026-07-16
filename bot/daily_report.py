@@ -127,9 +127,7 @@ class OverlayDaily:
     account_mode: str = ""
     usdc_available_after_maintenance: float = 0.0
     unified_account_ratio: float | None = None
-    portfolio_margin_ratio: float | None = None
     target_notional_usd: float = 0.0
-    capped_notional_usd: float = 0.0
     reserve_required_usd: float = 0.0
     reserve_shortfall_usd: float = 0.0
     flags: list[str] = field(default_factory=list)
@@ -220,16 +218,11 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         getattr(snap, "spot_usdc_available_after_maintenance", 0.0) or 0.0
     )
     out.unified_account_ratio = getattr(snap, "unified_account_ratio", None)
-    out.portfolio_margin_ratio = getattr(snap, "portfolio_margin_ratio", None)
     if btc_snapshot is not None and btc_price > 0.0:
         spot_btc = max(0.0, float(getattr(btc_snapshot, "spot_btc", 0.0) or 0.0))
         btc_inventory = spot_btc * btc_price
         mult = max(0.0, _f(overlay_cfg.get("mult"), 0.10))
         out.target_notional_usd = mult * btc_inventory
-        order_cap = max(0.0, _f(overlay_cfg.get("max_order_notional_usd"), 0.0))
-        position_cap = max(0.0, _f(overlay_cfg.get("max_position_notional_usd"), 0.0))
-        caps = [cap for cap in (order_cap, position_cap) if cap > 0]
-        out.capped_notional_usd = min([out.target_notional_usd, *caps])
         btc_leverage = max(1.0, _f((config.get("execution") or {}).get("leverage"), 10.0))
         eth_leverage = max(1.0, _f(overlay_cfg.get("leverage"), 5.0))
         live_btc_long = max(0.0, float(getattr(btc_snapshot, "perp_long_qty", 0.0) or 0.0))
@@ -243,7 +236,7 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         out.reserve_required_usd = (
             btc_short_reserve
             + max(0.0, _f(overlay_cfg.get("min_operational_buffer_usd"), 10.0))
-            + out.capped_notional_usd / eth_leverage
+            + out.target_notional_usd / eth_leverage
         )
         out.reserve_shortfall_usd = max(
             0.0,
@@ -333,11 +326,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     st = state.strategy.state
     is_naked = st in (NAKED_LONG, LEGACY_NAKED_2X)
     apparent = HEDGED if snapshot.perp_short_qty > _TOL_BTC else NAKED_LONG
-    expected_long = (
-        snapshot.spot_btc * params.long_overlay_mult
-        if is_naked and variant == VARIANT_UNHEDGE_2X
-        else 0.0
-    )
+    expected_long = snapshot.spot_btc if is_naked and variant == VARIANT_UNHEDGE_2X else 0.0
     expected_short = snapshot.spot_btc if st == HEDGED else 0.0
     stop_trigger = state.long_stop_trigger or (
         state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
@@ -402,7 +391,6 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     if r.liq_distance is not None and 0 <= r.liq_distance <= liq_warn_pct:
         r.flags.append(f"🚨 liq buffer thin: price {r.liq_distance*100:.1f}% above liq {r.liq_px:.1f}")
     if (is_naked and variant == VARIANT_UNHEDGE_2X
-            and (config.get("strategy") or {}).get("naked_stop_intrabar", False)
             and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor):
         r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
     if not r.flags:
@@ -490,13 +478,12 @@ def render_daily(r: DailyReport) -> str:
         if ov.account_value or ov.position_szi or ov.open_order_count:
             L.append(f"  acct {_money(ov.account_value)} · szi {ov.position_szi:+.8f} {ov.symbol} · "
                      f"open_orders {ov.open_order_count} · sl_anchor {ov.sl_oid or 'off'}")
-        ratio = ov.portfolio_margin_ratio if ov.account_mode == "portfolio_margin" else ov.unified_account_ratio
         L.append(
-            f"  mode {ov.account_mode or 'unknown'} · ratio {_pct(ratio, signed=False)} · "
+            f"  mode {ov.account_mode or 'unknown'} · ratio {_pct(ov.unified_account_ratio, signed=False)} · "
             f"USDC after-maint {_money(ov.usdc_available_after_maintenance)}"
         )
         L.append(
-            f"  target/planned {_money(ov.target_notional_usd)}/{_money(ov.capped_notional_usd)} · "
+            f"  target {_money(ov.target_notional_usd)} · "
             f"reserve {_money(ov.reserve_required_usd)} · shortfall {_money(ov.reserve_shortfall_usd)}"
         )
         for flag in ov.flags:
