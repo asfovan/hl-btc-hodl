@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import bot.state_engine as se
@@ -44,6 +45,7 @@ execution:
   perp_symbol: BTC
   state_path: "{state_path}"
   max_order_btc: 2.0
+  reconcile_overlay: true
   leverage: 10
 strategy:
   variant: unhedge_2x
@@ -96,14 +98,15 @@ class FakeClient:
 
 
 class FakeAccount:
-    def __init__(self, snap: AccountSnapshot) -> None:
+    def __init__(self, snap: AccountSnapshot, *, order_status: dict | None = None) -> None:
         self.snap = snap
+        self._order_status = order_status or {}
 
     def snapshot(self, **kwargs):
         return self.snap
 
     def order_status(self, oid):
-        return {}
+        return self._order_status
 
 
 class SequenceAccount:
@@ -134,6 +137,40 @@ class FillSequenceAccount(SequenceAccount):
         ]
 
 
+class MutableAccount(FakeAccount):
+    pass
+
+
+class MutableClient(FakeClient):
+    def __init__(self, account: MutableAccount, *, fill_fractions: list[float] | None = None) -> None:
+        super().__init__()
+        self.account = account
+        self.fill_fractions = list(fill_fractions or [1.0])
+
+    def market_open(self, **kwargs):
+        requested = float(kwargs["sz"])
+        fraction = self.fill_fractions.pop(0) if self.fill_fractions else 1.0
+        filled = requested * fraction
+        snap = self.account.snap
+        if kwargs["is_buy"]:
+            self.account.snap = replace(snap, perp_long_qty=snap.perp_long_qty + filled, perp_long_entry=100.0)
+        else:
+            self.account.snap = replace(snap, perp_short_qty=snap.perp_short_qty + filled, perp_short_entry=100.0)
+        self.calls.append(("market_open", kwargs))
+        return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": "100"}
+
+
+def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
+    cfg = _config(tmp_path, execution_target="mainnet" if production else "none")
+    text = cfg.read_text(encoding="utf-8")
+    text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
+    text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
+    text = text.replace("variant: unhedge_2x", "variant: base")
+    text = text.replace("naked_stop_intrabar: true", "naked_stop_intrabar: false")
+    cfg.write_text(text, encoding="utf-8")
+    return cfg
+
+
 def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0,
               max_order_btc: float = 3.0) -> dict:
     return {
@@ -142,7 +179,9 @@ def _live_cfg(*, reserve_ratio: float = 0.0, min_notional: float = 10.0,
             "perp_symbol": "BTC",
             "max_order_btc": max_order_btc,
             "leverage": 10,
+            "reconcile_overlay": True,
         },
+        "strategy": {"variant": "unhedge_2x"},
         "risk": {
             "usdc_reserve_ratio": reserve_ratio,
             "min_notional_usd": min_notional,
@@ -285,31 +324,24 @@ def test_live_reserved_buy_skips_below_min_notional() -> None:
     assert audit[0]["kwargs"]["note"] == "spot_usdc_not_available_or_dust"
 
 
-def test_live_open_short_prefunds_spot_buy_with_usdc_reserve() -> None:
+def test_live_open_short_does_not_spend_unrelated_free_usdc() -> None:
     cfg = _live_cfg(reserve_ratio=0.20)
     price = 100.0
     buy_snap = AccountSnapshot(spot_btc=1.0, spot_usdc_free=120.0, equity_usd=120.0)
-    expected_buy = se._reserved_spot_buy_qty(buy_snap, cfg, price)
-    after_buy = AccountSnapshot(
-        spot_btc=1.0 + expected_buy,
-        spot_usdc_free=120.0 - expected_buy * price,
-        equity_usd=120.0 - expected_buy * price,
-    )
     client = FakeClient()
 
     se._execute_event_live(
         _event(OrderIntent("perp_short", "sell", 1.0)),
         cfg,
         client,
-        SequenceAccount([buy_snap, after_buy]),
+        SequenceAccount([buy_snap]),
         StrategyParams(),
         price=price,
     )
 
-    spot_call = next(kw for name, kw in client.calls if name == "spot_market_buy")
     short_call = next(kw for name, kw in client.calls if name == "market_open" and not kw["is_buy"])
-    assert abs(spot_call["qty_btc_est"] - expected_buy) < 1e-12
-    assert abs(short_call["sz"] - after_buy.spot_btc) < 1e-12
+    assert not any(name == "spot_market_buy" for name, _ in client.calls)
+    assert abs(short_call["sz"] - buy_snap.spot_btc) < 1e-12
 
 
 def test_run_once_report_only_routes_hedge_without_saving(tmp_path) -> None:
@@ -484,7 +516,10 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
     # so the split completes -> opens the full short hedge.
     cfg = _config(tmp_path)
     _seed_naked_state(cfg, long_stop_trigger=95.0)
-    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    account = FakeAccount(
+        AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0),
+        order_status={"status": "filled"},
+    )
     signal = MarketSignal(bar_open_ms=1000, prev_close=95.0, close=95.0,
                           prev_ema=100.0, ema=100.0, last_price=95.0)
 
@@ -574,7 +609,7 @@ def test_live_cross_retry_skips_already_closed_long_and_opens_short(tmp_path) ->
     assert ("market_open", {"symbol": "BTC", "is_buy": False, "sz": 1.0}) in client.calls
 
 
-def test_run_once_replays_missed_cross_bar(monkeypatch, tmp_path) -> None:
+def test_run_once_freezes_missed_cross_bar(monkeypatch, tmp_path) -> None:
     cfg = _config(tmp_path)
     state_path = tmp_path / "state.json"
     state_path.write_text(
@@ -587,6 +622,7 @@ def test_run_once_replays_missed_cross_bar(monkeypatch, tmp_path) -> None:
         }),
         encoding="utf-8",
     )
+    before = state_path.read_bytes()
     signals = [
         MarketSignal(bar_open_ms=2000, prev_close=101.0, close=99.0,
                      prev_ema=100.0, ema=100.0, last_price=98.0),
@@ -602,10 +638,11 @@ def test_run_once_replays_missed_cross_bar(monkeypatch, tmp_path) -> None:
         now_ms=4000,
     )
 
-    assert "missed_bars_replayed:2" in out
-    assert "下穿EMA开空对冲" in out
-    assert "市价平" in out
-    assert "市价卖" in out
+    assert "gap_frozen:new_bars=2" in out
+    assert "GAP冻结" in out
+    assert "市价平" not in out
+    assert "市价卖" not in out
+    assert state_path.read_bytes() == before
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:
@@ -653,3 +690,93 @@ def test_maintain_naked_overlay_respects_debt_cap() -> None:
     assert audit[0]["kwargs"]["note"] == "debt_cap"
     assert audit[0]["intent"] == "perp_long"
     assert audit[0]["debt_ratio"] > audit[0]["max_debt_ratio"]
+
+
+def test_base_report_only_hedge_opens_short_without_perp_long_or_spot_buy(tmp_path) -> None:
+    cfg = _base_config(tmp_path)
+    signal = MarketSignal(
+        bar_open_ms=1000,
+        prev_close=101.0,
+        close=99.0,
+        prev_ema=100.0,
+        ema=100.0,
+        last_price=99.0,
+    )
+
+    out = run_once(
+        str(cfg),
+        client=FakeClient(),
+        account=FakeAccount(AccountSnapshot(spot_btc=1.0)),
+        signal=signal,
+        now_ms=2000,
+    )
+
+    assert "市价卖" in out
+    assert "市价平" not in out
+    assert "现货买" not in out
+    assert "永续多" not in out
+
+
+def test_production_base_fails_closed_on_unexpected_live_long(tmp_path) -> None:
+    cfg = _base_config(tmp_path, production=True)
+    client = FakeClient()
+    signal = MarketSignal(1000, 101.0, 101.0, 100.0, 100.0, 101.0)
+
+    try:
+        run_once(
+            str(cfg),
+            execute=True,
+            client=client,
+            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0)),
+            signal=signal,
+            now_ms=2000,
+        )
+    except RuntimeError as exc:
+        assert "base_naked_but_live_long" in str(exc)
+    else:
+        raise AssertionError("expected production invariant failure")
+
+    assert client.calls == []
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_production_base_retries_partial_short_and_commits_only_after_truth_matches(monkeypatch, tmp_path) -> None:
+    cfg = _base_config(tmp_path, production=True)
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(AccountSnapshot(spot_btc=1.0))
+    client = MutableClient(account, fill_fractions=[0.5, 1.0])
+    signal = MarketSignal(1000, 101.0, 99.0, 100.0, 100.0, 99.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+
+    opens = [kwargs for name, kwargs in client.calls if name == "market_open"]
+    assert [kwargs["sz"] for kwargs in opens] == [1.0, 0.5]
+    saved = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
+    assert saved["strategy"]["state"] == "HEDGED"
+    assert saved["ledger"]["short_qty"] == 1.0
+    assert saved["ledger"]["long_qty"] == 0.0
+
+
+def test_production_base_does_not_commit_when_exchange_truth_never_reaches_target(monkeypatch, tmp_path) -> None:
+    cfg = _base_config(tmp_path, production=True)
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    client = FakeClient()  # response says filled, but account truth never changes.
+    signal = MarketSignal(1000, 101.0, 99.0, 100.0, 100.0, 99.0)
+
+    try:
+        run_once(
+            str(cfg),
+            execute=True,
+            client=client,
+            account=FakeAccount(AccountSnapshot(spot_btc=1.0)),
+            signal=signal,
+            now_ms=2000,
+        )
+    except RuntimeError as exc:
+        assert "post_transition" in str(exc)
+        assert "state_hedged_but_no_short" in str(exc)
+    else:
+        raise AssertionError("expected post-trade truth confirmation failure")
+
+    assert len([1 for name, _ in client.calls if name == "market_open"]) == 1
+    assert not (tmp_path / "state.json").exists()

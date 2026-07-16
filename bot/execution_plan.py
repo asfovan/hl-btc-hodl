@@ -52,7 +52,7 @@ def execute_transition(
     params: StrategyParams,
     fees: FeeConfig = FeeConfig(),
     *,
-    variant: str = VARIANT_UNHEDGE_2X,
+    variant: str = VARIANT_BASE,
     max_debt_ratio: float | None = None,
 ) -> tuple[StrategyState, ExecutionEvent]:
     """Apply one filled strategy transition to the local ledger and return order intents."""
@@ -150,4 +150,3 @@ def complete_split_hedge(
             OrderIntent("perp_short", "sell", ledger.short_qty),
         ),
     )
-

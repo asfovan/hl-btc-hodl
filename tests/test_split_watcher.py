@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from bot.market_data import MarketSignal
@@ -133,7 +134,10 @@ def test_split_at_trigger_completes_hedge(tmp_path) -> None:
     config = _runtime(cfg)
     store = StateStore(tmp_path / "state.json")
     client = FakeClient()
-    account = FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0))
+    account = FakeAccount(
+        AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0),
+        order_status={"status": "filled"},
+    )
 
     res = watch_split_once(config, client, account, object(), store,
                            live=True, now_ms=2000, signal=_signal(95.0))
@@ -208,3 +212,31 @@ def test_runtime_init_failure_is_fail_open_error(monkeypatch) -> None:
     assert "runtime_init_failed_after_2_attempts" in err["reason"]
     assert "TimeoutError: HL still down" in err["reason"]
     assert calls["n"] == 2
+
+
+def test_main_requires_execute_second_gate(monkeypatch) -> None:
+    seen: list[bool] = []
+    runtime = ({"strategy": {"variant": "unhedge_2x"}}, object(), object(), object(), object(), True)
+    monkeypatch.setattr(split_watcher, "_build_watcher_runtime_with_retry", lambda *a, **k: (runtime, None))
+    monkeypatch.setattr(
+        split_watcher,
+        "watch_split_once",
+        lambda *a, live, **k: seen.append(live) or {"status": "skipped", "reason": "test"},
+    )
+    monkeypatch.setattr(sys, "argv", ["split_watcher", "--once", "--quiet-idle"])
+
+    assert split_watcher.main() == 0
+    assert seen == [False]
+
+
+def test_main_returns_nonzero_when_poll_errors(monkeypatch) -> None:
+    runtime = ({"strategy": {"variant": "unhedge_2x"}}, object(), object(), object(), object(), True)
+    monkeypatch.setattr(split_watcher, "_build_watcher_runtime_with_retry", lambda *a, **k: (runtime, None))
+    monkeypatch.setattr(
+        split_watcher,
+        "watch_split_once",
+        lambda *a, **k: {"status": "error", "reason": "read timeout"},
+    )
+    monkeypatch.setattr(sys, "argv", ["split_watcher", "--once", "--execute", "--quiet-idle"])
+
+    assert split_watcher.main() == 1

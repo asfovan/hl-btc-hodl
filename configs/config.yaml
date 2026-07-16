@@ -1,6 +1,8 @@
 execution:
   # Requires CLI --execute as a second live gate.
   execution_target: mainnet
+  # committed production profile hard-lock；测试/研究配置可省略。
+  production_lock: true
   env_path: configs/.env.mainnet
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
@@ -12,27 +14,35 @@ execution:
   # engine auto-syncs manual UBTC spot fills and excludes bot-owned spot orders.
   cashflow_store: data/cashflows.jsonl
   cashflow_lookback_days: 3
-  # Live hard guard for current full-overlay gray-run. Current spot is ~0.00673 UBTC.
+  # Per-route live hard guard; current UBTC stack is below 0.01 BTC.
   max_order_btc: 0.01
+  # base 生产态禁止自动补 1x 永续多腿；该开关只供历史 unhedge_2x 代码路径。
+  reconcile_overlay: false
   leverage: 10
   slip: 0.0005
   perp_fee: 0.0005
   spot_fee: 0.0010
 
 strategy:
-  # Winner mirror: btc-hodl unhedge_2x + naked_stop B-split.
-  variant: unhedge_2x
+  # 生产定档 = btc-hodl base：NAKED_LONG 仅持 UBTC 现货，HEDGED 才开等额永续空。
+  variant: base
   symbol: BTC
+  base: 15m
   ema_timeframe: 1d
   tp_pct: 4.0
   sl_pct: 3.0
   naked_stop_pct: 5.0
   long_overlay_mult: 1.0
-  naked_stop_intrabar: true
+  # base 无额外永续多腿；盘中 split 条件单链路必须关闭。
+  naked_stop_intrabar: false
   # This repo intentionally does not run constant-leverage rebalance.
   rebalance_enabled: false
   overlay:
     enable: false
+    # Historical research path only. Even outside production_lock, live overlay
+    # freezes unless the main engine has written a recent FSM heartbeat.
+    require_main_heartbeat: true
+    main_heartbeat_max_age_minutes: 45
     drop_trigger: 0.10
     mult: 1.0
     sl: 0.05
@@ -49,10 +59,10 @@ strategy:
 risk:
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
-  # C 方案: live 买 BTC 前预留占 NAV 的此比例 USDC,作 perp 保证金/强平垫。
+  # live 买 BTC 前预留占 NAV 的此比例 USDC,作下一次 short hedge 保证金垫。
   # reserve_usd = usdc_reserve_ratio * NAV; 可买 USDC = free*0.999 - reserve_usd。
-  # <=0 或缺省 = 关闭,等价旧行为。生产默认 0.20,强平垫约 -21%。
-  # 低于约 1/(1+leverage) 可能开不出下一条 perp,live 会告警但不阻断。
+  # <=0 或缺省 = 关闭。生产默认 0.20，避免买币后下一条 short 缺保证金。
+  # 低于约 1/(1+leverage) 可能开不出下一条 short,live 会告警但不阻断。
   usdc_reserve_ratio: 0.20
 
 hyperliquid:

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# hl-btc-hodl independent overlay watcher. Intended for a per-minute songshu
+# Historical/research-only independent overlay watcher. Production config keeps
+# it disabled; live mode also requires a recent main-engine FSM heartbeat.
+# Intended for a per-minute songshu
 # no_agent cron; the inner loop polls every few seconds and exits before the
 # next cron fire.
 #

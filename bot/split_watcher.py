@@ -20,11 +20,11 @@ Design choices (vs the btc-hodl blueprint that re-implements the transition):
   it from the stored stop order (still open/canceled/filled), not from a rebound
   price heuristic.
 
-Run one poll (default):
-    python -m bot.split_watcher --once
+Run one live research poll (production base must keep this disabled):
+    python -m bot.split_watcher --once --execute
 
 Short fast-poll loop, suitable for a per-minute cron wrapper:
-    python -m bot.split_watcher --loop --poll-seconds 5 --run-seconds 55 --quiet-idle
+    python -m bot.split_watcher --loop --poll-seconds 5 --run-seconds 55 --quiet-idle --execute
 """
 from __future__ import annotations
 
@@ -36,9 +36,9 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterator, Optional
 
 from bot.config import load_config
-from bot.execution_plan import split_fired
+from bot.execution_plan import VARIANT_UNHEDGE_2X, split_fired
 from bot.market_data import load_market_signal
-from bot.state_engine import _build_runtime, _long_stop_filled, _strategy_params, run_once
+from bot.state_engine import _build_runtime, _long_stop_filled, _strategy_params, _variant, run_once
 from bot.state_store import StateStore
 from strategy.models import NAKED_LONG
 
@@ -106,6 +106,8 @@ def watch_split_once(
 
     if not live:
         return _result("skipped", "not_live")
+    if _variant(config) != VARIANT_UNHEDGE_2X:
+        return _result("skipped", "variant_not_unhedge_2x")
     if not strat.get("naked_stop_intrabar", False):
         return _result("skipped", "feature_disabled")
     if account is None:
@@ -241,6 +243,7 @@ def _build_watcher_runtime_with_retry(config_path: str, *, attempts: int = 3, ba
 def main() -> int:
     ap = argparse.ArgumentParser(description="hl-btc-hodl fast REST split watcher")
     ap.add_argument("--config", default="configs/config.yaml")
+    ap.add_argument("--execute", action="store_true", help="第二实盘闸；缺省只跳过，不会下单")
     ap.add_argument("--once", action="store_true", help="只轮询一次(默认)")
     ap.add_argument("--loop", action="store_true", help="持续快轮询")
     ap.add_argument("--poll-seconds", type=float, default=5.0)
@@ -255,7 +258,7 @@ def main() -> int:
         "--runtime-retries",
         type=int,
         default=int(os.environ.get("SPLIT_WATCHER_RUNTIME_RETRIES", "3")),
-        help="HL runtime 初始化失败时的短重试次数;仍失败则跳过本轮并返回 rc=0",
+        help="HL runtime 初始化失败时的短重试次数;仍失败则返回非零",
     )
     ap.add_argument(
         "--runtime-backoff-seconds",
@@ -273,9 +276,11 @@ def main() -> int:
     if runtime is None:
         assert init_error is not None
         print(format_result(init_error), flush=True)
-        return 0
-    config, client, account, info, store, live = runtime
+        return 1
+    config, client, account, info, store, target_live = runtime
+    live = bool(args.execute) and bool(target_live)
     start = time.monotonic()
+    had_error = False
     while True:
         with nonblocking_lock(args.state_lock) as locked:
             if not locked:
@@ -285,6 +290,8 @@ def main() -> int:
                     res = watch_split_once(config, client, account, info, store, live=live)
                 except Exception as exc:  # noqa: BLE001 - keep loop alive, surface loudly
                     res = _result("error", f"{type(exc).__name__}: {exc}")
+        if res["status"] == "error":
+            had_error = True
         if not args.quiet_idle or res["status"] in ("completed", "error"):
             print(format_result(res), flush=True)
         if args.once or not args.loop:
@@ -292,7 +299,7 @@ def main() -> int:
         if args.run_seconds > 0 and time.monotonic() - start >= args.run_seconds:
             break
         time.sleep(max(0.2, args.poll_seconds))
-    return 0
+    return 1 if had_error else 0
 
 
 if __name__ == "__main__":

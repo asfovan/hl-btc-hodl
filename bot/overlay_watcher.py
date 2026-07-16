@@ -52,6 +52,7 @@ def main() -> int:
     args = ap.parse_args()
 
     start = time.monotonic()
+    had_error = False
     while True:
         with nonblocking_lock(args.lock_file) as locked:
             if locked:
@@ -62,6 +63,8 @@ def main() -> int:
             else:
                 out = "overlay skipped state=locked warnings=overlay watcher locked"
         idle = "overlay ok" in out and "actions=" not in out and "warnings=" not in out
+        if "overlay error" in out or "overlay error" in out.lower():
+            had_error = True
         if not args.quiet_idle or not idle:
             print(out, flush=True)
         if args.once or not args.loop:
@@ -69,7 +72,7 @@ def main() -> int:
         if args.run_seconds > 0 and time.monotonic() - start >= args.run_seconds:
             break
         time.sleep(max(0.2, args.poll_seconds))
-    return 0
+    return 1 if had_error else 0
 
 
 if __name__ == "__main__":

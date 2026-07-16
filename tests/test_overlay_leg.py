@@ -123,6 +123,7 @@ def _config(tmp_path: Path, *, enable: bool = True) -> dict[str, Any]:
                 "tp_ladder": [1.0, 1.5, 2.0],
                 "tp_splits": [0.5, 0.25, 0.25],
                 "leverage": 5,
+                "require_main_heartbeat": False,
                 "state_path": str(tmp_path / "overlay_state.json"),
                 "nav_store": str(tmp_path / "overlay_nav.jsonl"),
             }
@@ -161,14 +162,37 @@ def test_disabled_overlay_skips(tmp_path) -> None:
     assert res.status == "skipped"
 
 
-def test_dry_run_updates_anchor_and_emits_entry_intent(tmp_path) -> None:
+def test_live_overlay_freezes_without_main_engine_heartbeat(tmp_path) -> None:
+    cfg = _config(tmp_path)
+    cfg["strategy"]["overlay"]["require_main_heartbeat"] = True
+    cfg["execution"]["state_path"] = str(tmp_path / "main_state.json")
+    client = FakeClient()
+
+    res = maintain_overlay(
+        cfg,
+        client,
+        FakeAccount(Snap()),
+        FakeAccount(Snap(spot_btc=0.1)),
+        _store(cfg),
+        last_price=100000.0,
+        now_ms=1,
+        live=True,
+    )
+
+    assert res.status == "frozen"
+    assert any("heartbeat missing" in warning for warning in res.warnings)
+    assert client.calls == []
+    assert _store(cfg).load() is None
+
+
+def test_dry_run_emits_entry_intent_without_writing_state(tmp_path) -> None:
     cfg = _config(tmp_path)
     store = _store(cfg)
     res = maintain_overlay(cfg, FakeClient(), FakeAccount(Snap()), FakeAccount(Snap(spot_btc=0.1)),
                            store, last_price=100000.0, now_ms=1, live=False)
     assert res.status == "dry_run"
     assert res.intent and res.intent["entry"]["px"] == 90000.0
-    assert store.load().leg.anchor == 100000.0
+    assert store.load() is None
 
 
 def test_entry_fill_places_tp_and_sl(tmp_path) -> None:
@@ -300,7 +324,7 @@ def test_run_once_dry_uses_injected_runtime_and_config_file(tmp_path) -> None:
                    signal=Signal(100000.0), now_ms=1)
 
     assert "overlay dry_run" in out
-    assert Path(cfg["strategy"]["overlay"]["state_path"]).exists()
+    assert not Path(cfg["strategy"]["overlay"]["state_path"]).exists()
 
 
 def test_full_close_without_sl_anchor_price_below_entry_books_sl(tmp_path) -> None:

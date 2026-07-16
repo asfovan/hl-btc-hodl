@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,11 +36,32 @@ class MarketSignal:
 
 
 def _closed_candles(info: Any, symbol: str, interval: str, limit: int, now_ms: int) -> list[dict[str, Any]]:
-    span = _interval_ms(interval) * max(limit + 3, 4)
+    step = _interval_ms(interval)
+    span = step * max(limit + 3, 4)
     rows = info.candles_snapshot(symbol, interval, int(now_ms - span), int(now_ms)) or []
-    closed = [r for r in rows if int(_f(r.get("T"))) <= now_ms and _f(r.get("c")) > 0.0]
+    closed = []
+    for row in rows:
+        open_ms = int(_f(row.get("t")))
+        close_ms = int(_f(row.get("T")))
+        close = _f(row.get("c"))
+        if close_ms <= now_ms and open_ms > 0 and close_ms >= open_ms and math.isfinite(close) and close > 0.0:
+            closed.append(row)
     closed.sort(key=lambda r: int(_f(r.get("t"))))
-    return closed[-limit:]
+    closed = closed[-limit:]
+    if len(closed) >= 2:
+        opens = [int(_f(row.get("t"))) for row in closed]
+        if len(opens) != len(set(opens)):
+            raise RuntimeError(f"duplicate {interval} candle opens")
+        gaps = [(a, b) for a, b in zip(opens, opens[1:]) if b - a != step]
+        if gaps:
+            raise RuntimeError(f"non-contiguous {interval} candles:{gaps[-3:]}")
+    if closed:
+        last_close_ms = int(_f(closed[-1].get("T")))
+        if now_ms - last_close_ms > 2 * step:
+            raise RuntimeError(f"stale {interval} candles:last_close_ms={last_close_ms}")
+        if interval == "1d" and any(int(_f(row.get("t"))) % 86_400_000 != 0 for row in closed):
+            raise RuntimeError("1d candles are not UTC 00:00 aligned")
+    return closed
 
 
 def _ema(values: list[float], period: int) -> list[float]:
@@ -93,14 +115,16 @@ def load_market_signals(
 ) -> list[MarketSignal]:
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     base = _closed_candles(info, symbol, base_interval, max(limit, 4), now_ms)
-    daily = _closed_candles(info, symbol, ema_interval, max(ema_period * 4, 90), now_ms)
+    daily = _closed_candles(info, symbol, ema_interval, max(ema_period * 14, 300), now_ms)
     if len(base) < 2:
         raise RuntimeError("not enough closed base candles")
     if len(daily) < ema_period:
         raise RuntimeError("not enough closed EMA candles")
     daily_ema = _ema([_f(r.get("c")) for r in daily], ema_period)
     mids = info.all_mids()
-    current_last = _f(mids.get(symbol)) or _f(base[-1].get("c"))
+    current_last = _f(mids.get(symbol))
+    if not math.isfinite(current_last) or current_last <= 0.0:
+        raise RuntimeError(f"invalid live midpoint for {symbol}:{mids.get(symbol)!r}")
     out: list[MarketSignal] = []
     for idx in range(1, len(base)):
         prev, cur = base[idx - 1], base[idx]
@@ -112,8 +136,8 @@ def load_market_signals(
             close=_f(cur.get("c")),
             prev_ema=_ema_at(daily, daily_ema, prev_close_ms),
             ema=_ema_at(daily, daily_ema, close_ms),
-            # Historical missed bars decide from their closed OHLC/EMA, but any
-            # live catch-up order must execute at the current market proxy.
+            # The full sequence is used for GAP detection/resync review. Live
+            # engine execution freezes on a gap and never trades a historical bar.
             last_price=current_last,
         ))
     return out

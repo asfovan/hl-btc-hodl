@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# hl-btc-hodl split watcher:快轮询实盘 1x 永续多腿是否已被盘中 naked_stop 平掉,
+# 历史 unhedge_2x split watcher；base 生产必须保持 paused，且不能传 --execute。
+# 仅研究环境用于快轮询实盘 1x 永续多腿是否已被盘中 naked_stop 平掉,
 # 若已平且存档 stop 订单终态确认触发,则秒级补空——实际补空委托主引擎 run_once,
 # 与 15m 引擎共用同一套 split/记账/落库实现,零语义漂移。
 #

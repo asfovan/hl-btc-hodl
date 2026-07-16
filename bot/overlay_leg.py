@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -10,6 +11,7 @@ from bot.config import load_config
 from bot.market_data import load_market_signal
 from bot.overlay_state import OverlayBotState, OverlayNavStore, OverlayOrderAnchors, OverlayStateStore
 from bot.state_engine import ROOT, _build_runtime, _f
+from bot.state_store import StateStore
 from exchange.hl_account import HyperliquidAccountMonitor
 from exchange.hl_client import HyperliquidHodlClient
 from strategy.overlay_machine import (
@@ -166,8 +168,32 @@ def _ensure_state(store: OverlayStateStore, last_price: float, now_ms: int) -> O
     state = store.load()
     if state is None:
         state = OverlayBotState.fresh(last_price, now_ms=now_ms)
-        store.save(state)
     return state
+
+
+def _main_heartbeat_warning(config: dict[str, Any], now_ms: int) -> str | None:
+    """Require a recent main-engine state write before an independent overlay acts."""
+    overlay_cfg = _overlay_cfg(config)
+    if not overlay_cfg.get("require_main_heartbeat", True):
+        return None
+    execution = config.get("execution", {}) or {}
+    state_path = Path(execution.get("state_path") or (ROOT / "data" / "fsm_state.json"))
+    if not state_path.exists():
+        return f"main engine heartbeat missing:{state_path}"
+    try:
+        updated_at = StateStore(state_path).load().updated_at
+        dt = datetime.fromisoformat(updated_at)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_seconds = now_ms / 1000.0 - dt.timestamp()
+    except Exception as exc:  # noqa: BLE001 - malformed heartbeat must freeze overlay
+        return f"main engine heartbeat unreadable:{type(exc).__name__}: {exc}"
+    max_age = max(60.0, _f(overlay_cfg.get("main_heartbeat_max_age_minutes"), 45.0) * 60.0)
+    if age_seconds < -300.0:
+        return f"main engine heartbeat is in the future:{age_seconds:.0f}s"
+    if age_seconds > max_age:
+        return f"main engine heartbeat stale:{age_seconds:.0f}s>{max_age:.0f}s"
+    return None
 
 
 def _save(store: OverlayStateStore, state: OverlayBotState, now_ms: int) -> None:
@@ -530,6 +556,10 @@ def maintain_overlay(config: dict[str, Any], client: Any, overlay_account: Any, 
     overlay_cfg = _overlay_cfg(config)
     if not overlay_cfg.get("enable", False):
         return OverlayResult(status="skipped", warnings=("overlay disabled",))
+    if live:
+        heartbeat_warning = _main_heartbeat_warning(config, now_ms)
+        if heartbeat_warning is not None:
+            return OverlayResult(status="frozen", warnings=(heartbeat_warning,))
     symbol = (config.get("execution") or {}).get("perp_symbol", "BTC")
     params = _params(overlay_cfg)
     maker_fee = _f(overlay_cfg.get("maker_fee"), 0.0002)
@@ -554,7 +584,6 @@ def maintain_overlay(config: dict[str, Any], client: Any, overlay_account: Any, 
     if not live:
         if is_flat(state.leg):
             on_anchor_update(state.leg, last_price)
-        _save(store, state, now_ms)
         intent = overlay_intent(config, state, float(getattr(main_snapshot, "spot_btc", 0.0) or 0.0), last_price, client)
         return OverlayResult(status="dry_run", warnings=tuple(warnings), state=state.leg.state.value, intent=intent)
 
@@ -616,6 +645,10 @@ def run_once(config_path: str = str(ROOT / "configs" / "config.yaml"), *, execut
         and bool(overlay_cfg.get("enable", False))
         and str((config.get("execution") or {}).get("execution_target", "")).lower() == "mainnet"
     )
+    if live:
+        heartbeat_warning = _main_heartbeat_warning(config, now_ms)
+        if heartbeat_warning is not None:
+            return format_result(OverlayResult(status="frozen", warnings=(heartbeat_warning,)))
     if client is None or overlay_account is None or main_account is None:
         client, overlay_account, main_account, info = _build_overlay_runtime(config, live=live)
     else:

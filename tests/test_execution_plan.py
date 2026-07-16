@@ -3,6 +3,8 @@ from __future__ import annotations
 from bot.coin_accounting import HodlLedger
 from bot.execution_plan import (
     FeeConfig,
+    VARIANT_BASE,
+    VARIANT_UNHEDGE_2X,
     complete_split_hedge,
     execute_transition,
     long_stop_intent,
@@ -29,6 +31,7 @@ def test_unhedge_transition_closes_short_buys_spot_and_opens_long() -> None:
         90.0,
         StrategyParams(),
         FEES,
+        variant=VARIANT_UNHEDGE_2X,
     )
 
     assert new_state.state == NAKED_LONG
@@ -51,6 +54,7 @@ def test_hedge_transition_closes_long_first_then_opens_full_short() -> None:
         110.0,
         StrategyParams(),
         FEES,
+        variant=VARIANT_UNHEDGE_2X,
     )
 
     assert new_state.state == HEDGED
@@ -72,6 +76,7 @@ def test_debt_cap_transition_skips_open_long() -> None:
         110.0,
         StrategyParams(),
         FEES,
+        variant=VARIANT_UNHEDGE_2X,
         max_debt_ratio=0.001,
     )
 
@@ -106,3 +111,21 @@ def test_long_stop_intent_and_split_completion() -> None:
     assert ledger.long_pnl_total < 0.0
     assert ledger.short_qty == ledger.spot_btc
     assert _legs(event) == [("perp_long_stop", "filled"), ("perp_short", "sell")]
+
+
+def test_base_is_safe_default_and_never_creates_perp_long() -> None:
+    state = StrategyState(state=HEDGED, hedge_entry=99.95, hedge_low=94.0)
+    ledger = HodlLedger(spot_btc=1.0, short_qty=1.0, short_entry=99.95)
+
+    _, event = execute_transition(
+        state,
+        ledger,
+        Decision(UNHEDGE, "tp"),
+        90.0,
+        StrategyParams(),
+        FEES,
+        variant=VARIANT_BASE,
+    )
+
+    assert ledger.long_qty == 0.0
+    assert not any(intent.leg == "perp_long" for intent in event.intents)

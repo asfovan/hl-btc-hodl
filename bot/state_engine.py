@@ -13,6 +13,8 @@ from bot.cashflow import sync_spot_cashflows
 from bot.execution_plan import (
     FeeConfig,
     OrderIntent,
+    VARIANT_BASE,
+    VARIANT_UNHEDGE_2X,
     complete_split_hedge,
     execute_transition,
     long_stop_intent,
@@ -35,6 +37,29 @@ def _f(value: Any, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _variant(cfg: dict[str, Any]) -> str:
+    value = str((cfg.get("strategy") or {}).get("variant") or VARIANT_BASE)
+    if value not in {VARIANT_BASE, VARIANT_UNHEDGE_2X}:
+        raise ValueError(f"unknown strategy.variant={value!r}")
+    return value
+
+
+def _retry_call(fn, *, attempts: int = 3, backoff_seconds: float = 1.0):
+    """Bounded retry for read-only HL REST/TLS operations."""
+    attempts = max(1, int(attempts))
+    last_exc: Exception | None = None
+    for idx in range(attempts):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - read path retries are fail-closed
+            last_exc = exc
+            if idx + 1 >= attempts:
+                break
+            time.sleep(max(0.0, float(backoff_seconds)) * (idx + 1))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _strategy_params(cfg: dict[str, Any]) -> StrategyParams:
@@ -82,7 +107,7 @@ def _usdc_reserve_warning(cfg: dict[str, Any]) -> str | None:
     return None
 
 
-def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float) -> BotState:
+def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float, *, variant: str = VARIANT_BASE) -> BotState:
     if snapshot.perp_short_qty > 0.0:
         strategy = StrategyState(
             state=HEDGED,
@@ -94,46 +119,89 @@ def _fresh_from_snapshot(snapshot: AccountSnapshot, price: float) -> BotState:
         strategy = StrategyState(state=NAKED_LONG, naked_entry=price)
     state = BotState.fresh()
     state.strategy = strategy
-    state.ledger.spot_btc = snapshot.spot_btc
-    state.ledger.long_qty = snapshot.perp_long_qty if strategy.state == NAKED_LONG else 0.0
-    state.ledger.long_entry = snapshot.perp_long_entry if strategy.state == NAKED_LONG else 0.0
-    state.ledger.short_qty = snapshot.perp_short_qty if strategy.state == HEDGED else 0.0
-    state.ledger.short_entry = snapshot.perp_short_entry if strategy.state == HEDGED else 0.0
+    _sync_quantities(state, snapshot)
     state.last_price = price
     return state
 
 
 def _sync_quantities(state: BotState, snapshot: AccountSnapshot) -> None:
     state.ledger.spot_btc = snapshot.spot_btc
-    if state.strategy.state == HEDGED:
-        state.ledger.short_qty = snapshot.perp_short_qty
-        state.ledger.short_entry = snapshot.perp_short_entry or state.ledger.short_entry
-        state.ledger.long_qty = 0.0
-        state.ledger.long_entry = 0.0
-    else:
-        state.ledger.long_qty = snapshot.perp_long_qty
-        state.ledger.long_entry = snapshot.perp_long_entry or state.ledger.long_entry
-        state.ledger.short_qty = 0.0
-        state.ledger.short_entry = 0.0
+    state.ledger.long_qty = snapshot.perp_long_qty
+    state.ledger.long_entry = snapshot.perp_long_entry if snapshot.perp_long_qty > 0 else 0.0
+    state.ledger.short_qty = snapshot.perp_short_qty
+    state.ledger.short_entry = snapshot.perp_short_entry if snapshot.perp_short_qty > 0 else 0.0
 
 
-def _monitor_warnings(state: BotState, snapshot: AccountSnapshot, *, min_btc: float = 1e-8) -> list[str]:
-    warnings: list[str] = []
+def _position_invariant_errors(
+    state_name: str,
+    snapshot: AccountSnapshot,
+    *,
+    variant: str,
+    min_btc: float = 1e-8,
+) -> list[str]:
+    """Return exchange-truth violations for one canonical FSM state."""
+    errors: list[str] = []
+    tol = max(min_btc, 1e-5, snapshot.spot_btc * 0.002)
     if snapshot.spot_btc <= min_btc:
-        warnings.append("no_spot_ubtc")
-    if state.strategy.state == HEDGED and snapshot.perp_short_qty <= min_btc:
-        warnings.append("state_hedged_but_no_short")
-    if state.strategy.state == NAKED_LONG and snapshot.perp_short_qty > min_btc:
-        warnings.append("state_naked_but_live_short")
-    if state.strategy.state == HEDGED and snapshot.spot_btc > min_btc and snapshot.perp_short_qty > min_btc:
-        diff = abs(snapshot.spot_btc - snapshot.perp_short_qty) / snapshot.spot_btc
-        if diff > 0.02:
-            warnings.append(f"short_not_equal_spot:{diff:.1%}")
-    if state.strategy.state == NAKED_LONG and snapshot.perp_long_qty > min_btc and snapshot.spot_btc > min_btc:
-        diff = abs(snapshot.spot_btc - snapshot.perp_long_qty) / snapshot.spot_btc
-        if diff > 0.02:
-            warnings.append(f"long_not_equal_spot:{diff:.1%}")
-    return warnings
+        errors.append("no_spot_ubtc")
+    if snapshot.perp_short_qty > tol and snapshot.perp_long_qty > tol:
+        errors.append("simultaneous_long_and_short")
+
+    def drift(label: str, qty: float) -> str:
+        if snapshot.spot_btc <= min_btc:
+            return f"{label}:spot_unavailable"
+        return f"{label}:{abs(snapshot.spot_btc - qty) / snapshot.spot_btc:.1%}"
+
+    if state_name == HEDGED:
+        if snapshot.perp_long_qty > tol:
+            errors.append("state_hedged_but_live_long")
+        if snapshot.perp_short_qty <= min_btc:
+            errors.append("state_hedged_but_no_short")
+        elif abs(snapshot.spot_btc - snapshot.perp_short_qty) > tol:
+            errors.append(drift("short_not_equal_spot", snapshot.perp_short_qty))
+    elif state_name == NAKED_LONG:
+        if snapshot.perp_short_qty > tol:
+            errors.append("state_naked_but_live_short")
+        if variant == VARIANT_BASE:
+            if snapshot.perp_long_qty > tol:
+                errors.append("base_naked_but_live_long")
+        elif variant == VARIANT_UNHEDGE_2X:
+            if snapshot.perp_long_qty <= min_btc:
+                errors.append("unhedge_naked_but_no_long")
+            elif abs(snapshot.spot_btc - snapshot.perp_long_qty) > tol:
+                errors.append(drift("long_not_equal_spot", snapshot.perp_long_qty))
+        else:
+            errors.append(f"unknown_variant:{variant}")
+    else:
+        errors.append(f"unknown_state:{state_name}")
+    return errors
+
+
+def _monitor_warnings(
+    state: BotState,
+    snapshot: AccountSnapshot,
+    *,
+    variant: str = VARIANT_BASE,
+    min_btc: float = 1e-8,
+) -> list[str]:
+    return _position_invariant_errors(
+        state.strategy.state,
+        snapshot,
+        variant=variant,
+        min_btc=min_btc,
+    )
+
+
+def _require_live_invariants(
+    state_name: str,
+    snapshot: AccountSnapshot,
+    *,
+    variant: str,
+    context: str,
+) -> None:
+    errors = _position_invariant_errors(state_name, snapshot, variant=variant)
+    if errors:
+        raise RuntimeError(f"live_position_invariant_failed:{context}:{','.join(errors)}")
 
 
 def _known_long_stop_open(state: BotState, snapshot: AccountSnapshot) -> bool:
@@ -162,15 +230,22 @@ def _long_stop_filled(state: BotState, snapshot: AccountSnapshot, account: Any) 
         return False
     if _known_long_stop_open(state, snapshot):
         return False
-    status = account.order_status(int(state.long_stop_oid)) if hasattr(account, "order_status") else {}
+    status = (
+        _retry_call(
+            lambda: account.order_status(int(state.long_stop_oid)),
+            attempts=3,
+            backoff_seconds=0.5,
+        )
+        if hasattr(account, "order_status")
+        else {}
+    )
     if _order_status_filled(status):
         return True
     if _order_status_canceled(status):
         return False
-    # If the old stop is no longer open and the long leg is gone, hedge rather than
-    # silently re-open risk. A true manual close should leave the stop open, or show
-    # a canceled terminal status.
-    return True
+    # Unknown is not evidence of a fill. Fail closed and retry/reconcile later;
+    # opening a short from an unconfirmed stop would manufacture a new position.
+    return False
 
 
 def _base_interval_ms(cfg: dict[str, Any]) -> int:
@@ -206,10 +281,14 @@ def _build_runtime(cfg: dict[str, Any], client: Any | None, account: Any | None)
     if client is None:
         execution = cfg.get("execution", {}) or {}
         hl = cfg.get("hyperliquid", {}) or {}
-        client = HyperliquidHodlClient.from_env(
-            execution.get("env_path", "configs/.env.mainnet"),
-            base_url=hl.get("base_url", "https://api.hyperliquid.xyz"),
-            timeout_seconds=int(hl.get("timeout_seconds", 10)),
+        client = _retry_call(
+            lambda: HyperliquidHodlClient.from_env(
+                execution.get("env_path", "configs/.env.mainnet"),
+                base_url=hl.get("base_url", "https://api.hyperliquid.xyz"),
+                timeout_seconds=int(hl.get("timeout_seconds", 10)),
+            ),
+            attempts=3,
+            backoff_seconds=1.0,
         )
     info = client.exchange.info
     if account is None:
@@ -306,98 +385,129 @@ def _execute_event_live(event, cfg: dict[str, Any], client: Any, account: Any,
     sends the missing quantity.
     """
     execution = cfg.get("execution", {}) or {}
+    variant = _variant(cfg)
     perp_symbol = execution.get("perp_symbol", "BTC")
     spot_symbol = execution.get("spot_symbol", "UBTC/USDC")
     out: list[dict[str, Any]] = []
 
     def snap() -> AccountSnapshot:
-        return account.snapshot(symbol=perp_symbol, spot_token="UBTC")
-
-    bought_spot_this_event = False
-
-    def buy_live_free_usdc(s: AccountSnapshot) -> AccountSnapshot:
-        nonlocal bought_spot_this_event
-        if bought_spot_this_event:
-            return s
-        qty = _reserved_spot_buy_qty(s, cfg, price)
-        if not _tradeable_btc(qty, cfg, price):
-            return s
-        routes = route_intents(
-            (OrderIntent("spot", "buy", qty, note="use_live_free_usdc"),),
-            perp_symbol=perp_symbol,
-            spot_symbol=spot_symbol,
+        return _retry_call(
+            lambda: account.snapshot(symbol=perp_symbol, spot_token="UBTC"),
+            attempts=3,
+            backoff_seconds=0.5,
         )
-        _guard_routes(routes, cfg, live=True)
-        out.extend(execute_routes(client, routes, dry_run=False))
-        bought_spot_this_event = True
-        return snap()
 
-    for intent in event.intents:
+    production_lock = bool(execution.get("production_lock", False))
+    intents = list(event.intents)
+    if getattr(event, "action", None) == UNHEDGE and not any(intent.leg == "spot" for intent in intents):
+        insert_at = next(
+            (idx + 1 for idx, intent in enumerate(intents) if intent.leg == "perp_short"),
+            0,
+        )
+        intents.insert(insert_at, OrderIntent("spot", "buy", 0.0, note="recover_live_free_usdc"))
+    for intent in intents:
         if intent.side in ("skip", "filled"):
             out.append(_local_ack(intent.note or intent.side, intent))
             continue
+        if variant == VARIANT_BASE and intent.leg in {"perp_long", "perp_long_stop"}:
+            raise RuntimeError(f"base_variant_rejected_intent:{intent.leg}:{intent.side}")
+        max_attempts = 3 if production_lock and intent.leg in {"perp_long", "perp_short", "spot"} else 1
+        for _attempt in range(max_attempts):
+            s = snap()
+            adjusted: OrderIntent | None = None
+            note = ""
+            if intent.leg == "perp_long" and intent.side == "sell" and intent.reduce_only:
+                qty = s.perp_long_qty
+                if _tradeable_btc(qty, cfg, price):
+                    adjusted = OrderIntent("perp_long", "sell", qty, reduce_only=True, note=intent.note)
+                else:
+                    note = "perp_long_already_closed_or_dust"
+            elif intent.leg == "perp_short" and intent.side == "buy" and intent.reduce_only:
+                qty = s.perp_short_qty
+                if _tradeable_btc(qty, cfg, price):
+                    adjusted = OrderIntent("perp_short", "buy", qty, reduce_only=True, note=intent.note)
+                else:
+                    note = "perp_short_already_closed_or_dust"
+            elif intent.leg == "perp_short" and intent.side == "sell":
+                target = s.spot_btc
+                missing = max(0.0, target - s.perp_short_qty)
+                if _tradeable_btc(missing, cfg, price):
+                    adjusted = OrderIntent("perp_short", "sell", missing, note=intent.note)
+                else:
+                    note = "perp_short_already_open_or_dust"
+            elif intent.leg == "perp_long" and intent.side == "buy":
+                target = s.spot_btc * params.long_overlay_mult
+                missing = max(0.0, target - s.perp_long_qty)
+                if _tradeable_btc(missing, cfg, price):
+                    adjusted = OrderIntent("perp_long", "buy", missing, note=intent.note)
+                else:
+                    note = "perp_long_already_open_or_dust"
+            elif intent.leg == "spot" and intent.side == "buy":
+                # Use true free USDC, not the paper PnL estimate. This absorbs real
+                # fees/slippage and makes retry after a successful close_short/close_long
+                # safe: the second tick buys only what is actually available.
+                qty = _reserved_spot_buy_qty(s, cfg, price)
+                if _tradeable_btc(qty, cfg, price):
+                    adjusted = OrderIntent("spot", "buy", qty, note="use_live_free_usdc")
+                else:
+                    note = "spot_usdc_not_available_or_dust"
+            elif intent.leg == "perp_long_stop" and intent.side == "sell" and intent.reduce_only:
+                qty = s.perp_long_qty
+                if _tradeable_btc(qty, cfg, price):
+                    adjusted = OrderIntent(
+                        "perp_long_stop", "sell", qty, reduce_only=True,
+                        trigger_px=intent.trigger_px, note=intent.note,
+                    )
+                else:
+                    note = "perp_long_stop_no_live_long"
+            else:
+                raise ValueError(f"unsupported live intent: {intent}")
 
-        s = snap()
-        adjusted: OrderIntent | None = None
-        note = ""
-        if intent.leg == "perp_long" and intent.side == "sell" and intent.reduce_only:
-            qty = s.perp_long_qty
-            if _tradeable_btc(qty, cfg, price):
-                adjusted = OrderIntent("perp_long", "sell", qty, reduce_only=True, note=intent.note)
-            else:
-                note = "perp_long_already_closed_or_dust"
-        elif intent.leg == "perp_short" and intent.side == "buy" and intent.reduce_only:
-            qty = s.perp_short_qty
-            if _tradeable_btc(qty, cfg, price):
-                adjusted = OrderIntent("perp_short", "buy", qty, reduce_only=True, note=intent.note)
-            else:
-                note = "perp_short_already_closed_or_dust"
-        elif intent.leg == "perp_short" and intent.side == "sell":
-            s = buy_live_free_usdc(s)
-            target = s.spot_btc
-            missing = max(0.0, target - s.perp_short_qty)
-            if _tradeable_btc(missing, cfg, price):
-                adjusted = OrderIntent("perp_short", "sell", missing, note=intent.note)
-            else:
-                note = "perp_short_already_open_or_dust"
-        elif intent.leg == "perp_long" and intent.side == "buy":
-            s = buy_live_free_usdc(s)
-            target = s.spot_btc * params.long_overlay_mult
-            missing = max(0.0, target - s.perp_long_qty)
-            if _tradeable_btc(missing, cfg, price):
-                adjusted = OrderIntent("perp_long", "buy", missing, note=intent.note)
-            else:
-                note = "perp_long_already_open_or_dust"
-        elif intent.leg == "spot" and intent.side == "buy":
-            # Use true free USDC, not the paper PnL estimate. This absorbs real
-            # fees/slippage and makes retry after a successful close_short/close_long
-            # safe: the second tick buys only what is actually available.
-            qty = _reserved_spot_buy_qty(s, cfg, price)
-            if _tradeable_btc(qty, cfg, price):
-                adjusted = OrderIntent("spot", "buy", qty, note="use_live_free_usdc")
-                bought_spot_this_event = True
-            else:
-                note = "spot_usdc_not_available_or_dust"
-        elif intent.leg == "perp_long_stop" and intent.side == "sell" and intent.reduce_only:
-            qty = s.perp_long_qty
-            if _tradeable_btc(qty, cfg, price):
-                adjusted = OrderIntent(
-                    "perp_long_stop", "sell", qty, reduce_only=True,
-                    trigger_px=intent.trigger_px, note=intent.note,
-                )
-            else:
-                note = "perp_long_stop_no_live_long"
-        else:
-            raise ValueError(f"unsupported live intent: {intent}")
+            if adjusted is None:
+                out.append(_local_ack(note, intent))
+                break
+            routes = route_intents((adjusted,), perp_symbol=perp_symbol, spot_symbol=spot_symbol)
+            _guard_routes(routes, cfg, live=True)
+            if any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
+                client.update_leverage(perp_symbol, int(execution.get("leverage", 10)), True)
+            rows = execute_routes(client, routes, dry_run=False)
+            out.extend(rows)
+            response = (rows[-1].get("response") or {}) if rows else {}
+            filled = _f(response.get("executedQty"))
+            if intent.leg == "spot":
+                if not production_lock or filled >= adjusted.qty_btc * 0.999:
+                    break
+                if filled > 0.0:
+                    for progress_attempt in range(3):
+                        progressed = snap().spot_btc >= s.spot_btc + filled * 0.9
+                        if progressed:
+                            break
+                        if progress_attempt < 2:
+                            time.sleep(0.25 * (progress_attempt + 1))
+                    else:
+                        raise RuntimeError("partial_fill_snapshot_not_visible:spot")
+            elif intent.leg in {"perp_long", "perp_short"}:
+                if not production_lock or filled >= adjusted.qty_btc * 0.999:
+                    break
+                if filled > 0.0:
+                    def progress_visible(after: AccountSnapshot) -> bool:
+                        if intent.leg == "perp_long" and intent.side == "buy":
+                            return after.perp_long_qty >= s.perp_long_qty + filled * 0.9
+                        if intent.leg == "perp_long":
+                            return after.perp_long_qty <= max(0.0, s.perp_long_qty - filled * 0.9)
+                        if intent.side == "sell":
+                            return after.perp_short_qty >= s.perp_short_qty + filled * 0.9
+                        return after.perp_short_qty <= max(0.0, s.perp_short_qty - filled * 0.9)
 
-        if adjusted is None:
-            out.append(_local_ack(note, intent))
-            continue
-        routes = route_intents((adjusted,), perp_symbol=perp_symbol, spot_symbol=spot_symbol)
-        _guard_routes(routes, cfg, live=True)
-        if any(route.method == "market_open" for route in routes) and hasattr(client, "update_leverage"):
-            client.update_leverage(perp_symbol, int(execution.get("leverage", 10)), True)
-        out.extend(execute_routes(client, routes, dry_run=False))
+                    for progress_attempt in range(3):
+                        if progress_visible(snap()):
+                            break
+                        if progress_attempt < 2:
+                            time.sleep(0.25 * (progress_attempt + 1))
+                    else:
+                        raise RuntimeError(f"partial_fill_snapshot_not_visible:{intent.leg}")
+            elif intent.leg not in {"perp_long", "perp_short"}:
+                break
     return out
 
 
@@ -450,7 +560,7 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
                         params: StrategyParams, *, live: bool, price: float = 0.0,
                         account: Any | None = None) -> list[dict[str, Any]]:
     strat = cfg.get("strategy", {}) or {}
-    if not strat.get("naked_stop_intrabar", False):
+    if _variant(cfg) != VARIANT_UNHEDGE_2X or not strat.get("naked_stop_intrabar", False):
         return []
     intent = long_stop_intent(state.strategy, state.ledger, params)
     existing = list(snapshot.long_stops)
@@ -509,7 +619,7 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
                             params: StrategyParams, *, live: bool, price: float = 0.0,
                             account: Any | None = None) -> list[dict[str, Any]]:
     execution = cfg.get("execution", {}) or {}
-    if not execution.get("reconcile_overlay", True):
+    if _variant(cfg) != VARIANT_UNHEDGE_2X or not execution.get("reconcile_overlay", False):
         return []
     if state.strategy.state != NAKED_LONG or snapshot.perp_short_qty > 1e-8:
         return []
@@ -548,33 +658,57 @@ def run_once(
     cfg = load_config(config_path)
     execution = cfg.get("execution", {}) or {}
     live = bool(execute) and str(execution.get("execution_target", "none")).lower() == "mainnet"
+    production_lock = bool(execution.get("production_lock", False))
+    variant = _variant(cfg)
     params = _strategy_params(cfg)
     fees = _fees(cfg)
     client, account, info = _build_runtime(cfg, client, account)
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if signal is None:
         strat = cfg.get("strategy", {}) or {}
-        signals = load_market_signals(
-            info,
-            symbol=execution.get("perp_symbol", strat.get("symbol", "BTC")),
-            base_interval=strat.get("base", "15m"),
-            ema_interval=strat.get("ema_timeframe", "1d"),
-            now_ms=now_ms,
+        signals = _retry_call(
+            lambda: load_market_signals(
+                info,
+                symbol=execution.get("perp_symbol", strat.get("symbol", "BTC")),
+                base_interval=strat.get("base", "15m"),
+                ema_interval=strat.get("ema_timeframe", "1d"),
+                now_ms=now_ms,
+            ),
+            attempts=3,
+            backoff_seconds=1.0,
         )
         signal = signals[-1]
     else:
         signals = [signal]
-    snapshot = account.snapshot(symbol=execution.get("perp_symbol", "BTC"), spot_token="UBTC")
+
+    def snapshot_now() -> AccountSnapshot:
+        return _retry_call(
+            lambda: account.snapshot(symbol=execution.get("perp_symbol", "BTC"), spot_token="UBTC"),
+            attempts=3,
+            backoff_seconds=0.5,
+        )
+
+    def confirmed_snapshot(state_name: str, *, context: str) -> AccountSnapshot:
+        last_snapshot: AccountSnapshot | None = None
+        last_errors: list[str] = []
+        for attempt in range(3):
+            last_snapshot = snapshot_now()
+            last_errors = _position_invariant_errors(state_name, last_snapshot, variant=variant)
+            if not last_errors:
+                return last_snapshot
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+        raise RuntimeError(f"live_position_invariant_failed:{context}:{','.join(last_errors)}")
+
+    snapshot = snapshot_now()
     store_path = execution.get("state_path") or str(ROOT / "data" / "fsm_state.json")
     store = StateStore(store_path)
     state_exists = Path(store_path).exists()
-    state = store.load() if state_exists else _fresh_from_snapshot(snapshot, signal.last_price)
+    state = store.load() if state_exists else _fresh_from_snapshot(snapshot, signal.last_price, variant=variant)
     # Persist the live daily EMA21 + close so the dashboard can render EMA21 /
     # deviation and recompute the cross-down trigger (mirrors hl-btc-lever). As
     # BotState fields these carry through every replace()/save path below.
-    state.ema_i = signal.ema
-    state.c_i = signal.close
-    warnings = _monitor_warnings(state, snapshot)
+    warnings = _monitor_warnings(state, snapshot, variant=variant)
     if live:
         reserve_warning = _usdc_reserve_warning(cfg)
         if reserve_warning is not None:
@@ -583,18 +717,53 @@ def run_once(
     decision = Decision(HOLD, "no_new_bar")
     action_note = "no_new_bar"
 
+    if state_exists:
+        signals_to_process = [s for s in signals if s.bar_open_ms > state.last_bar_ms]
+    else:
+        signals_to_process = [signal]
+    base_ms = _base_interval_ms(cfg)
+    gap_frozen = bool(
+        state_exists
+        and signals_to_process
+        and (
+            len(signals_to_process) > 1
+            or signals_to_process[0].bar_open_ms > state.last_bar_ms + base_ms
+        )
+    )
+    if gap_frozen:
+        warnings.append(
+            "gap_frozen:"
+            f"new_bars={len(signals_to_process)}:"
+            f"last_bar_ms={state.last_bar_ms}:"
+            f"latest_bar_ms={signals_to_process[-1].bar_open_ms}"
+        )
+        action_note = "gap_frozen"
+        _sync_quantities(state, snapshot)
+    elif live and production_lock:
+        _require_live_invariants(
+            state.strategy.state,
+            snapshot,
+            variant=variant,
+            context="pre_trade",
+        )
+
     # B-split: a resting long stop fired intrabar; local ledger still has long, live account does not.
     stop_trigger = state.long_stop_trigger or (
         state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
         if state.strategy.naked_entry
         else 0.0
     )
-    is_split = split_fired(
-        state.strategy,
-        state.ledger,
-        snapshot.perp_long_qty,
-        has_anchor=bool(state.long_stop_oid),
-        tol_btc=1e-8,
+    is_split = bool(
+        not gap_frozen
+        and variant == VARIANT_UNHEDGE_2X
+        and (cfg.get("strategy", {}) or {}).get("naked_stop_intrabar", False)
+        and split_fired(
+            state.strategy,
+            state.ledger,
+            snapshot.perp_long_qty,
+            has_anchor=bool(state.long_stop_oid),
+            tol_btc=1e-8,
+        )
     )
     if is_split and not _long_stop_filled(state, snapshot, account):
         is_split = False
@@ -605,7 +774,9 @@ def run_once(
         state.long_stop_qty = 0.0
         action_note = "manual_close_reconcile"
 
-    if is_split:
+    if gap_frozen:
+        pass
+    elif is_split:
         next_state = replace(state, ledger=replace(state.ledger))
         new_strategy, event = complete_split_hedge(
             next_state.strategy,
@@ -621,6 +792,13 @@ def run_once(
                                 account=account, params=params)
         action_note = event.reason
         if live:
+            refreshed = (
+                confirmed_snapshot(new_strategy.state, context="post_split")
+                if production_lock
+                else snapshot_now()
+            )
+            _sync_quantities(next_state, refreshed)
+            snapshot = refreshed
             next_state.long_stop_oid = None
             next_state.long_stop_trigger = 0.0
             next_state.long_stop_qty = 0.0
@@ -630,17 +808,7 @@ def run_once(
             state = next_state
     else:
         _sync_quantities(state, snapshot)
-        if state_exists:
-            signals_to_process = [s for s in signals if s.bar_open_ms > state.last_bar_ms]
-        else:
-            signals_to_process = [signal]
         if signals_to_process:
-            base_ms = _base_interval_ms(cfg)
-            if state_exists and (
-                len(signals_to_process) > 1
-                or signals_to_process[0].bar_open_ms > state.last_bar_ms + base_ms
-            ):
-                warnings.append(f"missed_bars_replayed:{len(signals_to_process)}")
             for idx, sig in enumerate(signals_to_process):
                 is_latest_signal = idx == len(signals_to_process) - 1
                 state.ema_i = sig.ema
@@ -663,6 +831,7 @@ def run_once(
                         sig.last_price,
                         params,
                         fees,
+                        variant=variant,
                         max_debt_ratio=_f((cfg.get("risk") or {}).get("max_debt_ratio"), 0.60),
                     )
                     next_state.strategy = new_strategy
@@ -674,11 +843,25 @@ def run_once(
                         # Leaving NAKED_LONG: drop the orphaned resting long-stop trigger.
                         audits.extend(_cancel_long_stops(snapshot, cfg, client, next_state, live=live))
                     if decision.action == UNHEDGE and live:
-                        refreshed = account.snapshot(symbol=execution.get("perp_symbol", "BTC"), spot_token="UBTC")
+                        refreshed = (
+                            confirmed_snapshot(new_strategy.state, context="post_transition")
+                            if production_lock
+                            else snapshot_now()
+                        )
+                        _sync_quantities(next_state, refreshed)
+                        snapshot = refreshed
                         audits.extend(_maintain_long_stop(
                             next_state, refreshed, cfg, client, params,
                             live=live, price=sig.last_price, account=account,
                         ))
+                    elif live:
+                        refreshed = (
+                            confirmed_snapshot(new_strategy.state, context="post_transition")
+                            if production_lock
+                            else snapshot_now()
+                        )
+                        _sync_quantities(next_state, refreshed)
+                        snapshot = refreshed
                     if live:
                         next_state.last_price = sig.last_price
                         next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -721,10 +904,7 @@ def run_once(
         state_dirty = _remember_bot_spot_oids(state, _audit_spot_order_oids(audits))
         if _audit_changes_account(audits):
             try:
-                snapshot = account.snapshot(
-                    symbol=execution.get("perp_symbol", "BTC"),
-                    spot_token="UBTC",
-                )
+                snapshot = snapshot_now()
                 _sync_quantities(state, snapshot)
                 state_dirty = True
             except Exception as exc:  # noqa: BLE001 - post-trade telemetry must not block

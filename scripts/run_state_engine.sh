@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# hl-btc-hodl unhedge_2x 状态机引擎:评估一次,按 config 走 report_only / mainnet。
+# hl-btc-hodl base 状态机引擎:评估一次,按 config 走 report_only / mainnet。
 # stdout 是 cron 友好的播报(songshu 网关 no_agent 任务逐字转发 Telegram)。
-# 每 15m 跑一次;NAKED_LONG<->HEDGED 转移按日线 EMA21 在引擎内自判,无 1h 再平衡。
+# 每 15m 跑一次;NAKED_LONG(仅现货)<->HEDGED(现货+等额空)按 UTC 日线 EMA21 自判。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . .venv/bin/activate

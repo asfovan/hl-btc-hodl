@@ -1,326 +1,214 @@
-# HL BTC-HODL 主策略文档 v0
+# hl-btc-hodl 生产策略与运维规范
 
-> 状态：**首轮专属回测完成 / 收益口径已对齐 btc-hodl / HL spot adapter、主循环、split watcher 已接入 / VPS songshu 灰度运行中 / NAKED_LONG 多腿已成交**（更新至 2026-07-02 HKT）。本仓目标是把 `btc-hodl unhedge_2x`
-> 的核心结构迁移成 **USDC 账户版**：保留 BTC 底仓，用永续多/空作为 overlay；不是继续沿用
-> `hl-btc-lever` 的 V-D `LEVERED↔FLAT` 纯 U 本位状态机。
+> 状态：2026-07-16 全面审计后定档。本文是本仓唯一权威策略文档。
 >
-> 计价口径：主指标暂定 **BTC 库存增长**，同时强制输出 U 本位 NAV / U-MDD / 负债率 / 强平风险。
-> 时区：数据 UTC；用户阅读按北京时间（UTC+8）。
->
-> 本文是 `hl-btc-hodl` 仓当前主策略指引。调参纪律：任何参数或执行机制上线前，必须先回 `/home/asfos/projects/binance-backtest` 新增专属回测；
-> 本文不能把 `btc-hodl` 或 `hl-btc-lever` 的历史数值直接当成本仓生产结论。
+> 信号时区：UTC；展示时区：HKT/UTC+8。
 
----
+## 0. 生产裁决
 
-## 0. 一句话定义
+`hl-btc-hodl` 与 `btc-hodl` 使用同一套 base 状态机和锁定信号参数，但 Hyperliquid 账户不启用 `unhedge_2x`。原因是额外永续多腿需要独立风险账户；在当前 HL 账户内叠加多腿会增加强平风险，并与用户确认的生产形态冲突。
 
-**用 USDC 账户持有 BTC 底仓，进攻期在底仓上叠一条固定数量 1x BTC 永续多腿；防御期不卖 BTC，
-而是平多腿并开全额永续空对冲，空单利润买回 BTC。**
+生产只有两个合法真仓：
 
-状态机完全参照 `btc-hodl`：base FSM 仍是 `NAKED_LONG ↔ HEDGED`；`unhedge_2x`
-的固定 1x 多腿是执行/会计 overlay，不是第三个状态。目标不是做一个更复杂的 V-D，而是做：
+| FSM | UBTC 现货 | BTC perp LONG | BTC perp SHORT | 净方向 |
+| --- | ---: | ---: | ---: | --- |
+| `NAKED_LONG` | `spot_btc` | 0 | 0 | 现货 1x 多 |
+| `HEDGED` | `spot_btc` | 0 | `≈ spot_btc` | 现货与空单近似对消 |
 
-```text
-spot BTC + fixed 1x perp long  <->  spot BTC + full perp short
-```
+硬规则：
 
-而不是：
+- 现货不因状态切换卖出。
+- `HEDGE` 只开与现货等额的永续空，不平任何“默认多腿”，因为生产没有多腿。
+- `UNHEDGE` 平空；释放出的可用正 USDC 在预留保证金后买入 UBTC；不再开永续多。
+- `naked_stop` 仍是整个 base FSM 的 5% 收盘信号，但 `naked_stop_intrabar=false`：没有永续多腿可供 reduce-only stop 盘中先平，因此不运行 split watcher。
+- 独立 Overlay 不属于当前生产策略，必须关闭。
 
-```text
-2x perp long  <->  0x USDC flat
-```
+`btc-hodl` 文档中的 `unhedge_2x` 赢家回测不等于本仓生产承诺。本仓没有启用该腿，因此不能把其末持币、U 倍数或 U-MDD 直接贴到本仓生产表现上；权威回测数字仍以 `/home/asfos/projects/btc-hodl/docs/btc_hodl_hedge_strategy.md` 的对应策略行和 `/home/asfos/projects/binance-backtest` 原始报告为准。
 
----
+## 1. 信号与状态机
 
-## 0.1 赢家总表
+锁定参数：
 
-> 口径：币本位，主指标=期末真净 BTC。日期对齐 `btc-hodl` 赢家总表：
-> `2024 NOBEAR = 2024-03-01→2025-10-01`；`2023 EX_W6 = 2023-01-09→2025-10-01`。
-> 两者均为独立冷启动，不是在长回测中途切窗。
+| 参数 | 生产值 |
+| --- | ---: |
+| base bar | 15m closed candle |
+| EMA | UTC 1d EMA21 |
+| HEDGED TP | 从 `hedge_entry` 下跌 4% |
+| HEDGED SL | 从 `hedge_low` 反弹 3% |
+| NAKED stop | 从 `naked_entry` 下跌 5% |
+| 日界 | UTC 00:00 |
+| UI/Telegram 时间 | HKT/UTC+8 |
 
-| 类别 | 方案 | 改执行层 | 形态 | 末持币 / 收益 | U-MDD | 关键风险 | 结论 |
-| --- | --- | :---: | :---: | ---: | ---: | --- | --- |
-| base 锁定 HODL | 现货裸多 ↔ 全额对冲收割，SHORT 利润买币、现货永不卖 | 否 | 1x 无杠杆 | 2024 NOBEAR `1.5295 BTC / +53.0%`；2023 EX_W6 `1.3901 BTC / +39.0%` | 2024 `-30.4%` / 2023 `-34.4%` | 无 2x 多腿；熊市对冲收割更友好 | 防御基座；不是 `hl-btc-hodl` 当前目标主线 |
-| unhedge_2x 收盘基线 | base + 平空后额外开 1x 永续多；下次 HEDGE 先平多再开空 | 否(收盘·次开) | ≈2x 多头 | 2024 NOBEAR `3.0277 BTC / +202.8% / 5.63x U`；2023 EX_W6 `6.2816 BTC / +528.2% / 41.73x U` | 2024 `-57.4%` / 2023 `-57.4%` | 负债→资不抵债路径；funding 倒贴；急跌慢一拍 | 进攻增强前身 / B-split 对照基线 |
-| ✅ 当前灰度主线 unhedge_2x + naked_stop 盘中触发 | 条件单先平多腿、watcher/主引擎补空；HL spot/UBTC + perp overlay 已接入 | 是(B-split) | ≈2x | 2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U` | 2024 `-45.6%` / 2023 `-45.6%` | 带熊全程更差；首个 split/UNHEDGE 真实链路尚未发生 | 收益口径已对齐 btc-hodl；当前 mainnet 小额灰度,未完成全链路验收 |
-
----
-
-## 1. 目标函数
-
-主目标是 **BTC 库存增长**；U 本位指标只作为生存约束。若 BTC 增长依赖不可承受的负债、强平尾部或执行假设，不得上线。
-
-| 指标 | 用途 | 说明 |
-| --- | --- | --- |
-| 期末净 BTC | 主目标 | `spot_btc + cash / price + perp_pnl / price`，衡量是否真正囤到更多 BTC |
-| U 本位 NAV / U-MDD | 风险约束 | 衡量账户真实权益和回撤，避免“币多但资不抵债” |
-| 负债 / 现货市值 | 爆仓路径 | USDC 债务或保证金亏损不能超过底仓承载能力 |
-| 强平距离 | 尾部风险 | 只看收盘会低估急跌风险，回测必须用 low 做盘中校验 |
-
----
-
-## 2. 状态机
-
-### 2.1 状态图
+状态转换：
 
 ```text
-默认态:
-│  1. NAKED_LONG: 持币裸多吃涨
-│  2. unhedge_2x: 额外叠加 fixed 1x perp long ≈ 2x 多头
-├─ a. 价格【下穿】大周期 EMA21
-└─ b. 从 naked_entry【续跌 naked_stop】 (下跌保护)
-
-⚠️ 以上 a/b 触发任一,均执行:
-〔unhedge_2x:先平 perp long(平后 USDC>0 则买回 BTC)〕+〔开 full perp short(与现货 BTC 等额)〕→ HEDGED 态
-
-HEDGED 态(临时对冲:保护 + 收割):
-├─ a. 从 short_entry【下跌 TP%】   (下跌收割)
-└─ b. 从 hedge_low【最低 15m 收盘价反弹 SL%】 (反转确认,摘对冲吃反弹)
-
-⚠️ 以上 a/b 先触发者走(动作相同),均执行:
-〔平空,USDC>0 则买回 BTC(现货永不卖)〕+〔unhedge_2x:再开 fixed 1x perp long〕→ 默认态
+NAKED_LONG（UBTC spot only）
+  ├─ 15m close 下穿 UTC 1d EMA21
+  └─ close <= naked_entry × 0.95
+          ↓ HEDGE：开 SHORT ≈ 当前 UBTC
+HEDGED（UBTC spot + equal BTC short）
+  ├─ close <= hedge_entry × 0.96
+  └─ close >= hedge_low × 1.03
+          ↓ UNHEDGE：平 SHORT；可用正 USDC 买 UBTC
+NAKED_LONG
 ```
 
-### 2.2 动作定义
+`hedge_low` 只用 closed 15m close 更新。历史 bar 的判定价与 live 下单价不能混为一谈；发生 GAP 时直接冻结，不按当前价重放历史动作。
 
-| 动作 | 执行语义 | 结果状态 |
-| --- | --- | --- |
-| `HEDGE` | 平固定多腿(USDC>0 则买回 BTC)；开与现货 BTC 等额的空腿 | `HEDGED` |
-| `UNHEDGE/TP` | 平空；若有正现金利润则买 BTC；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
-| `UNHEDGE/SL` | 平空；结算盈亏，USDC>0 则买回 BTC；按现货 BTC 数量开 1x 多腿 | `NAKED_LONG` |
-| `HOLD` | 只更新状态锚点，不调仓 | 当前状态 |
+## 2. 生产配置锁
 
-### 2.3 与 V-D 的核心区别
+`configs/config.yaml` 的 committed mainnet 形态：
 
-| 项 | `hl-btc-lever V-D` | `hl-btc-hodl` |
-| --- | --- | --- |
-| 进攻态 | 恒定 `2x` 永续多 | 现货 BTC + 固定数量 1x 永续多 |
-| 防御态 | 全 USDC，`0x` | 现货 BTC + 全额空，净 `0x` |
-| 下跌收益 | FLAT 只是避跌 | 空单赚钱，可买 BTC |
-| 再平衡 | 1h 调回 `2.0×equity` | 不做恒定杠杆再平衡 |
-| 费用结构 | 高频再平衡 + 多头 funding | 状态切换换手 + 多/空 funding |
-| 目标 | U NAV | BTC 库存，U 风控 |
+```yaml
+execution:
+  execution_target: mainnet
+  production_lock: true
+  reconcile_overlay: false
 
----
-
-## 3. 参数
-
-首版沿用 `btc-hodl unhedge_2x` 的锁定参数作为待验证起点：
-
-| 参数 | 起点值 | 含义 | 状态 |
-| --- | ---: | --- | --- |
-| base 周期 | 15m | 状态机评估和执行粒度 | 待回测确认 |
-| EMA 周期 | 1d | 下穿触发对冲 | 待回测确认 |
-| TP | 4% | HEDGED 期空单下跌收割 | 待回测确认 |
-| SL | 3% | HEDGED 期从最低 15m 收盘价反弹摘对冲 | 待回测确认 |
-| naked_stop | 5% | NAKED_LONG 续跌保护 | 待回测确认 |
-| long_overlay_mult | 1.0 | 现货 BTC 等额多腿 | 待回测确认 |
-| rebalance | off | 不做恒定杠杆再平衡 | 设计约束 |
-
-注意：
-
-- `long_overlay_mult=1.0` 表示 `spot 1x + perp long 1x ≈ 2x`。
-- 如果未来要扫 `0.5/1.0/1.5` 多腿倍率，应作为新策略族，不能混入当前 `unhedge_2x` 镜像口径。
-- 任何参数变更先在 `binance-backtest` 跑跨窗，不在本仓直接调参。
-
----
-
-## 4. 风险与命门
-
-| 命门 | 要求 | 裁决 |
-| --- | --- | --- |
-| 真实底仓 | 生产目标必须是 `spot BTC/UBTC + BTC perp overlay` | 纯 perp 模拟底仓只能临时仿真，不可直接上线 |
-| 负债 / 强平 | `max_debt_ratio` 初始沿用 `0.60`；强平检查用每根 low | 只挡加注，不主动卖币 |
-| perp 保证金来源 | unified account 下 perp 只认 USDC、BTC 不顶；UNHEDGE 买币须留够下轮 perp margin | 见 §6.1;C 方案已落地为 live 预留开关 |
-| 成本 | funding、手续费、滑点真实计入 | 不把 funding 当 edge |
-| 切换顺序 | 切防御先平多再补空；切进攻先平空、利润买 BTC、再开多 | 必须有 split watcher 或等价确认 |
-| 深熊 | 报告同时列全程、EX_W6、各 regime 独立收益和 U-MDD | `unhedge_2x` 深熊未必优，人工切换失败要单独披露 |
-
----
-
-## 5. 回测计划
-
-必须新增专属回测，而不是复用 `hl-btc-lever V-D` 或直接搬 `btc-hodl` 数字。
-
-### 5.1 基准组
-
-| 组 | 口径 | 目的 |
-| --- | --- | --- |
-| BTC 1x | 买入并持有 BTC | 裸持基准 |
-| `hl-btc-lever V-D` | `2x perp ↔ FLAT` | 旧杠杆腿对照 |
-| `btc-hodl unhedge_2x A` | 收盘·次开 | 结构蓝本对照 |
-| `btc-hodl unhedge_2x B-split` | 盘中平多、下一拍补空 | 当前生产语义对照 |
-| `hl-btc-hodl A` | 收盘·次开 | 本仓基础口径 |
-| `hl-btc-hodl B-split` | 平多盘中、补空下一拍 | 本仓候选生产口径 |
-
-### 5.2 必须输出
-
-| 指标 | 要求 |
-| --- | --- |
-| 期末净 BTC | 主指标 |
-| 期末 U NAV | 必须列 |
-| 最大 U NAV | 识别峰值幻觉 |
-| U-MDD | 必须列 |
-| BTC 本位 MDD | 可选但建议 |
-| 最深负债率 | 必须列 |
-| 强平标记 | 全/折扣现货口径都列 |
-| funding / fee | 分开列 |
-| 开平多、开平空次数 | 必须列 |
-| W0-W6 分窗 | 必须列 |
-
-### 5.3 初始报告建议
-
-建议在 `binance-backtest` 新增：
-
-- `scripts/hl_btc_hodl_unhedge2x_ab.py`
-- `docs/backtest-result/YYYY-MM-DD_HHMM_hl-btc-hodl-unhedge2x-ab.md`
-
-第一版只跑：
-
-```text
-start=2023-01-09
-base=15m
-EMA=1d
-TP=4%
-SL=3%
-naked_stop=5%
-long_overlay_mult=1.0
-A 收盘·次开
-B-split
+strategy:
+  variant: base
+  base: 15m
+  ema_timeframe: 1d
+  tp_pct: 4.0
+  sl_pct: 3.0
+  naked_stop_pct: 5.0
+  naked_stop_intrabar: false
+  overlay:
+    enable: false
 ```
 
----
+配置加载会校验数值、布尔类型和生产锁。mainnet + production lock 下，任何 `unhedge_2x`、盘中 split、自动补多腿、独立 Overlay 或参数漂移都会在运行时初始化前被拒绝。
 
-## 6. 执行层边界
+## 3. 交易真值和提交规则
 
-当前仓库已经有三层本地语义：
+交易所 snapshot 是 live 真值，本地 FSM 不是下单数量来源。
 
-- `strategy/state_machine.py`：`NAKED_LONG ↔ HEDGED` 判定与成交态更新。
-- `bot/coin_accounting.py`：USDC 账户版币本位账本，覆盖平空买币、负债保留、固定 1x 多腿、资金费方向。
-- `bot/execution_plan.py`：winner 执行计划，覆盖 `unhedge_2x` 正常切换与 `naked_stop_split` 盘中平多后补空。
-- `bot/hl_order_router.py`：把执行计划翻译为 HL 风格 `market_open/market_close/place_trigger/spot_market_buy` 调用。
-- `bot/state_engine.py`：串起行情信号、账户快照、状态机、执行计划、订单路由与 JSON 状态保存；默认 report-only，只有 `--execute` 且 `execution_target=mainnet` 才会下单。
-- `exchange/hl_client.py`：签名执行客户端，包含 perp 开平、触发单、`UBTC/USDC` spot IOC 买入；`UBTC/USDC` 会解析到 HL 内部 spot coin `@142`。
-- `exchange/hl_account.py`：读取 spot UBTC/USDC、BTC perp long/short、equity、reduce-only SL 触发单。
+### 3.1 下单前
 
-当前执行层状态：
+- `NAKED_LONG/base` 必须为：spot>0、LONG=0、SHORT=0。
+- `HEDGED` 必须为：spot>0、LONG=0、SHORT 与 spot 在容差内相等。
+- 同时存在 LONG/SHORT、状态与真仓冲突、spot 不可用时，production lock fail-closed，零新单。
 
-| 问题 | 要求 |
-| --- | --- |
-| spot BTC/UBTC 下单 | `spot_market_buy()` adapter/主循环/余额读取已接入；live 重试时按真实 free USDC 扫买,不再按纸面 PnL 估算 |
-| perp long overlay | NAKED_LONG 固定 1x 多腿已真实成交一次；缺腿 reconcile 受 `max_order_btc` 保护 |
-| perp short hedge | HEDGED 全额空腿路由已接入；首个真实补空仍待灰度触发 |
-| 多腿幂等 | live 每条腿下单前刷新真实仓位,已完成腿跳过,只补缺口；`market_close` 未成交/挂起会报错 |
-| reduce-only 保护 | NAKED_LONG 会维护一张匹配的 SL 触发单；换态/手动平仓会撤旧单,UNHEDGE 当拍补新 stop |
-| split watcher | 已接同一 `run_once` 实现；长腿消失后按存档 stop 订单终态归因,不再用当前价启发式 |
-| 漏跑处理 | 主引擎会逐根回放本地信号路径并告警 `missed_bars_replayed:N`;live 只执行第一个转移动作,避免一拍补多笔历史单 |
-| 账户 NAV | spot + perp + cash 不重复、不漏计；`nav_snapshots.jsonl` append-only |
-| 保证金机制 | 已核实为 unified account:USDC 单一池 spot/perp 互通、BTC 不顶 perp 保证金 → **UNHEDGE 全买 BTC 会锁死 perp 开仓**,见 §6.1 |
-| 灰度验收 | C 方案已落地,但仍缺真实触发一次平多→补空→平空→买 UBTC→开多全链路;未完成前不扩大仓位 |
+### 3.2 下单中
 
-运行纪律：
+- 每条结构性 perp 腿下单前重读 snapshot，只发送真实缺口。
+- production lock 最多做三次有界补足；`max_order_btc` 仍是每个路由的硬上限。
+- `HEDGE` 不会使用账户里无关的 free USDC 买现货。
+- `UNHEDGE` 的 spot 买入只使用真实 `spot_usdc_free`，并预留 `risk.usdc_reserve_ratio × NAV`；paper `ledger.usdc` 不参与 live gate。
 
-- 不要删除 `data/fsm_state.json`。冷启动会按当前价格/仓位重建 `naked_entry` 或 `hedge_low`;若在深回撤中重建,保护线会整体漂移,必须人工核锚。
-- `ledger.usdc` 是 `btc-hodl` paper mirror/诊断口径;LIVE 首个转移后可非 0,但它不是 HL 真实借款账。真实风险看交易所 NAV、保证金与强平价。
+### 3.3 下单后
 
-### 6.1 HL 保证金机制与资金闭环约束(命门,2026-07-02 核实)
+- 必须再次读取 snapshot 并满足目标状态，才保存新 FSM。
+- “API 返回有 executedQty”不等于完整成功；欠仓会继续按真实缺口补，最终仍不匹配则非零失败且不提交 FSM。
+- 遥测写失败可以丢一个点，但不能把真仓确认失败降级成 warning。
 
-**HL 账户模式与 OKX 统一账户不同,分三种口径:**
+## 4. 行情与网络安全
 
-- `standard/manual`:spot 与 perp 分账,靠 `usdClassTransfer` 互转;spot 余额**不**顶 perp 保证金。
-- **`unified account`(本账户当前口径)**:同种资产单一余额;USDC 在 spot/perp 间互通,但**只统一 USDC**——BTC/UBTC 本身仍不作 perp 抵押。
-- `portfolio margin`(2026-06-25 beta):BTC/HYPE 可作 perp 抵押(LTV 0.5)+ 不足自动借贷;门槛账户价值 `>$10,000`(或加权成交量 `>$5M`)且 `<$25M`,超 cap 自动退回 standard。
+行情加载必须同时满足：
 
-**当前账户实锤为 unified account**:2026-07-02 读链上,总 USDC 池 `117.03`,其中 spot 侧 `hold 41.4033` == perp `totalMarginUsed 41.4033`(perp 占用直接反映为 spot hold),`spot free 75.63` 两边共用。即 USDC 是**单一池互通**:`spot_market_buy` 与 perp margin 花同一坨钱,平空释放的 USDC 自动回 free 池、无需 `usdClassTransfer`。
+- close 与 live midpoint 为有限正数；不允许用旧 close 替代不可用 midpoint。
+- candle open 不重复，连续间隔严格等于 timeframe。
+- 最新 closed candle 不陈旧。
+- 1d candle open 必须对齐 UTC 00:00。
+- EMA21 使用足够 warmup（生产读取至少 300 根 1d）。
 
-**命门:USDC 全买 BTC → perp 开不出仓。** 策略语义是「平空后 USDC>0 全买回 BTC、现货永不卖」;但 perp long/short 在 unified 口径下**只能用 USDC 顶保证金,BTC 不顶**。若 UNHEDGE 把 free USDC 全买成 UBTC,USDC 池归零 → 当拍开 1x long 被拒、下一轮 HEDGE 也开不出 short,状态机与真实仓位脱节。当前 `_execute_event_live.buy_live_free_usdc` 正是 `free×0.999` 全额扫买 → **首个完整 `HEDGE→UNHEDGE` 轮会触发此死锁**。
+HL SDK 初始化、行情、账户 snapshot 和关键订单状态读取使用三次有界重试。重试耗尽即失败；不会继续使用旧余额或把网络错误解释成零仓位。
 
-**回测盲区**:币本位回测里 perp 是名义敞口、不占现金(负债记 `ledger.usdc`,可负=借入),所以回测永远看不到「USDC 被买光、开不出 perp」这层约束。B-split 的 `+347% / +887%` 是在「perp 不占保证金」假设下得到的;实盘能否兑现取决于下面的资金闭环是否闭合。
+## 5. GAP：冻结与安全自修复
 
-**三条解法与当前裁决(2026-07-02):**
+若本地 `last_bar_ms` 后出现多于一根新 closed bar，或首根新 bar 与游标不连续：
 
-- A｜开 **portfolio margin** 让 BTC 顶保证金(LTV 0.5)。正好匹配 HEDGED 态(spot BTC + full short = carry trade,spot/perp PnL 互抵、防强平)。代价:自动借贷利息、移除 spot↔perp firewall(**perp 强平会吃 UBTC 囤币,直接冲突「现货永不卖」命门**);且**当前 nav ~$545 < $10,000 门槛,暂不可开**。
-- B｜UNHEDGE 买币时**预留下一轮 perp margin**(≈ 目标名义 / 杠杆 × 安全系数),不全买。偏离回测口径 → 必须回 `binance-backtest` 补建模 perp margin 占用后再复核 sizing。
-- C｜**已落地**:维持 unified account,但 live 买 BTC 前按 `risk.usdc_reserve_ratio × NAV` 预留 USDC,剩余才买 UBTC。生产默认 `risk.usdc_reserve_ratio: 0.20`;`<=0` 或缺省等价旧的 free USDC 全额买入。该 guard 只改 live `_execute_event_live`,report-only/回测纸面路径暂不变。
+1. 本轮标记 `gap_frozen`；
+2. 零订单；
+3. 零 FSM 游标推进；
+4. 零多腿/stop/Overlay 维护；
+5. 保留真仓和现场供人工审计。
 
-参考强平垫(本账户实测维持保证金率 mmr≈4.4% 外推,NAKED_LONG long 腿,`mult=1.0`):
+禁止旧逻辑“逐根回放信号、按当前价格执行第一个历史动作”。该做法曾在 2026-07-14 因漏三根 bar 延迟执行真实 UNHEDGE，属于时间穿越下单。
 
-| 预留 USDC(占 NAV) | perp 强平价(现价下方) | 评价 |
-| --- | --- | --- |
-| 10% | ≈ −6.7% | 太薄,日内可击穿 |
-| 15% | ≈ −13% | 偏紧 |
-| **20%(生产默认)** | ≈ −21% | 接近当前 21.5%→−25% 安全度 |
-| 25% | ≈ −29% | 更稳、囤币略慢 |
+安全 resync：
 
-**当前处置**:C 方案已落地为 live 风控开关;首个完整 `HEDGE→UNHEDGE→NAKED_LONG` 全链路灰度仍需实测,完成前不扩大仓位。纸面/回测与 live 的买币口径偏差是已知事项,后续由 B 方案在 `binance-backtest` 建模 perp margin 占用后统一。
+```bash
+python -m scripts.resync_after_pause --config configs/config.yaml
+python -m scripts.resync_after_pause --config configs/config.yaml \
+  --apply --confirm-skip-history
+```
 
----
+工具只在以下条件全部成立时推进到最新 closed 15m：
 
-## 7. 裁决过程记录
+- 配置为 base；
+- 真实仓位满足当前 FSM 的 base 不变量；
+- 所有被跳过的 closed bar 都只产生 HOLD；
+- apply 使用显式双确认。
 
-### 2026-06-29 20:33 HKT：首轮专属 A/B-split 回测，口径对齐 btc-hodl 赢家总表
+它会先备份 FSM JSON、取消 stale long-stop、清空历史多腿/stop 锚并同步真仓。若跳过区间存在 HEDGE/UNHEDGE，工具拒绝自动 resync，必须先人工裁决真实应有状态。
 
-报告：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-06-29_2033_hl-btc-hodl-aligned.md`。
+## 6. split watcher 与独立 Overlay
 
-- 回测口径改为完全对齐 `btc-hodl` 赢家总表：`2024-03-01→2025-10-01` 与 `2023-01-09→2025-10-01`，两段均独立冷启动。
-- 旧报告里的 `W2-W5 +135.8%` 是生产候选裁决窗口，不是 `btc-hodl` 赢家总表收益口径，容易误读，已从主表移除。
-- B-split 对齐后：2024 NOBEAR `4.4739 BTC / +347.4% / 8.32x U`；2023 EX_W6 `9.8735 BTC / +887.4% / 65.59x U`。
-- 裁决：收益口径已对齐 `btc-hodl`；B-split 是当前候选主线，但 `hl-btc-hodl` 仍缺 HL spot/UBTC 底仓执行、perp overlay、split watcher 和灰度验收，不能直接生产。
+### 6.1 split watcher
 
-### 2026-06-29 21:10 HKT：winner 执行层本地语义对齐
+split watcher 是历史 `unhedge_2x + intrabar naked_stop` 兼容路径，生产必须 paused。代码有三层阻断：
 
-- 新增 USDC 账户版本地账本：正 USDC 才买 BTC，负 USDC 完整保留为债；`UNHEDGE` 后开固定数量 1x 多腿，不做 1h 再平衡。
-- 新增 winner 执行计划：`HEDGE` 先平多腿、买回正现金利润、再开全额空；`UNHEDGE` 先平空、利润买 BTC、再开 1x 多腿。
-- 新增 B-split 本地语义：`naked_stop` 条件单盘中平多腿后，`complete_split_hedge` 按触发价记平多、按当前 proxy 开全额空，并把 FSM 推到 `HEDGED`。
-- 新增 HL order router：perp 多/空切换、reduce-only 平仓、reduce-only SL 触发单已经能路由为 HL 风格调用；spot/UBTC 买入仍需要单独实盘适配。
-- 裁决：代码已对齐 winner 的本地账本/执行计划/订单路由，但仍未接 HL spot/UBTC 真实买入、持仓轮询、订单幂等和灰度验收，因此仍不能 mainnet。
+1. `variant` 必须是 `unhedge_2x`；
+2. `naked_stop_intrabar` 必须为 true；
+3. CLI 必须显式传 `--execute`，且 execution target 为 mainnet。
 
-### 2026-06-29 21:32 HKT：补 HL spot/UBTC adapter
+启动或轮询错误返回非零，便于 cron/Telegram 正确告警；未知 stop 终态不会被当作 filled。
 
-- 新增 `exchange/hl_client.py`：兼容 `HL_PRIVATE_KEY/HL_WALLET_ADDRESS` 与 `HL_SECRET_KEY/HL_ACCOUNT_ADDRESS` 两套 env 命名；真实实例化时拒绝 testnet base URL。
-- `spot_market_buy("UBTC/USDC", qty_btc_est=...)` 会解析为 HL 内部 spot coin `@142`，再用 SDK `market_open(..., is_buy=True)` 下 aggressive IOC 买单。
-- router 的 spot 路径已从“需要外部适配器”改为可调用 `spot_market_buy`；fake live 测试已覆盖。
-- 裁决：spot adapter 已补，但状态机主循环还未把 signal → execution event → route → real client → state save 串起来；仍需小额 dry-run/mainnet 灰度后才能允许自动买 UBTC。
+### 6.2 独立 Overlay
 
-### 2026-06-29 21:55 HKT：主循环串联与账户监控
+独立 Overlay 不是生产组成。production lock 强制 `overlay.enable=false`。研究环境若启用 live，还必须读取主引擎 `fsm_state.updated_at` heartbeat；主引擎未启动、状态缺失或超过默认 45 分钟未更新时 Overlay 冻结。Overlay dry-run 不写 state，也不推进 anchor。
 
-- 新增主循环 `bot/state_engine.py`：读取 market signal、账户 snapshot、JSON state，按新 bar 触发 `decide()`，生成执行计划并路由到 `HyperliquidHodlClient`。
-- 新增账户监控 `exchange/hl_account.py`：读取 spot UBTC、USDC free/hold、BTC perp long/short、equity、open SL triggers。
-- 新增 NAKED_LONG overlay 对齐：若账户有 UBTC 现货但 perp 多腿不足，report-only 会显示待补多腿；live 下同样受 `max_order_btc` 硬保护。
-- 新增 live 硬保护：`execution.max_order_btc` 当前为 `0.01`，覆盖当前约 `0.00673 UBTC` 的全量 overlay 灰度；任何 live 路由超过该数量直接拒绝。
-- live 开 perp 前会按配置显式设置 `BTC` cross leverage，当前 `execution.leverage=10`。
-- 执行纪律：report-only 不下单、不保存状态；只有 `--execute` 且 `execution_target=mainnet` 才会下单并保存新状态。
-- 裁决：主循环已具备 dry-run 与 fake-live 覆盖；真实 mainnet 仍只允许小额灰度，先跑 report-only 核对账户快照，再由人工确认具体测试数量。
+## 7. 日报与 Dashboard 口径
 
-### 2026-06-29 23:13 HKT：真实数量 NAKED_LONG overlay 灰度
+- base `NAKED_LONG` 的 `expected_long_btc=0`；任何真实永续 LONG 都是红色异常，不是“缺腿/多腿 reconcile”。
+- `HEDGED` 必须报告 expected short=spot、real short 及差值。
+- short 的强平距离按 `liq/price - 1` 计算；long 才按 `1 - liq/price`。
+- Dashboard 只展示，不决定状态；最终验收以交易所 snapshot 和 FSM 双重核对。
+- `data/nav_snapshots.jsonl`、`data/cashflows.jsonl` 为 append-only 遥测；`ledger.usdc` 是 paper mirror，不是真实借款或可用余额。
 
-- 用户确认按真实数量测试；配置切到双闸门：`execution_target=mainnet` + CLI `--execute`，并把 `max_order_btc` 调到 `0.01` 覆盖当前底仓。
-- report-only 核对：账户 `spot_ubtc=0.00672731`、`usdc_free≈99.92`、无 perp long/short，计划补 `BTC long 0.0067273081`。
-- 第一次 live 先被保护挡住：`execution_target=none`，未下单。
-- 第二次 live 开多腿时发现 HL SDK size 精度限制，补了按 `szDecimals` 向下取整；实际多腿成交为 `0.00672 BTC @59172`。
-- 随后挂 reduce-only SL 时发现 trigger 价格精度限制，补了 HL wire price 取整；SL 已 resting，订单号 `482912739510`，交易所显示 `trigger=56135.0 / sz=0.00672`。
-- 当前状态：`NAKED_LONG`，现货 `0.0067273081 UBTC`，perp long `0.00672 BTC @59172`，perp short `0`，USDC free 约 `59.7`。本地 `data/fsm_state.json` 已保存对应状态与 SL 锚。
-- 裁决：NAKED_LONG 进攻态真实下单链路已打通；下一次需灰度验证的是 `naked_stop` 触发后的平多与补空 split 流程，以及之后的 `UNHEDGE` 平空买 UBTC 再开多流程。
+## 8. 2026-07-16 审计与处置记录
 
-### 2026-07-02 HKT：执行层加固与文档对齐
+审计发现：
 
-- `bot/state_engine.py` live 执行改为按真实仓位逐腿幂等:已平的 long/short 不重复平,已开的 short/long 只补缺口;买回 BTC 使用真实 `spot_usdc_free`,不再按纸面 PnL 估算。
-- 漏跑处理改为从 `load_market_signals()` 逐根回放 FSM 判据,避免穿越型下穿信号蒸发;漏跑时报告 `missed_bars_replayed:N`。
-- `naked_stop` split 归因改用存档 stop 订单终态,不再用当前价反弹启发式;手动平仓/stop 未触发时不强行补空。
-- long-stop 维护会撤多余/旧触发单;UNHEDGE live 转回 NAKED_LONG 当拍补保护单,减少 15m 保护空窗。
-- `exchange/hl_client.market_close()` 现在拒绝 resting/未成交/零成交响应,避免把未平仓误当成功。
-- 文档状态改为:VPS songshu 灰度运行中,但首个 split/UNHEDGE 全链路仍未真实发生;完成前不扩大仓位。
+1. 生产实际运行 `unhedge_2x`，与用户确认的 base 形态冲突。
+2. 主引擎未把 `strategy.variant` 传给 `execute_transition()`，配置即使改 base 仍会走默认 unhedge 路径。
+3. `_maintain_naked_overlay()` 不检查 variant，会自动补永续多。
+4. GAP 回放历史信号并按当前价格下单；1537 次运行中有 54 次 ReadTimeout、47 次 missed-bar replay。
+5. 真仓不一致只有 warning；部分成交没有最终目标确认。
+6. K 线缺少连续性、新鲜度和 UTC 日界校验。
+7. split watcher 缺 CLI 第二闸，错误返回 rc=0。
+8. 独立 Overlay dry-run 会写状态，且缺主引擎 heartbeat。
 
-### 2026-07-02 HKT：HL 保证金机制核实 + 资金闭环命门(见 §6.1)
+止血动作：
 
-- 起因:确认「若 USDC 全买成 BTC,perp 用什么保证金」。链上核实当前账户为 **unified account**:总 USDC 池 `117.03`,spot `hold 41.4033` == perp `totalMarginUsed 41.4033`,USDC 单一池 spot/perp 互通、`spot_market_buy` 与 perp margin 同源。此前文档「spot/perp 分账、平空利润到不了 spot」的说法作废。
-- 但 unified 只统一 USDC,**BTC/UBTC 不顶 perp 保证金**(那是 portfolio margin 的能力,2026-06-25 beta 才 BTC LTV 0.5,且账户价值须 `>$10,000`,当前 `nav~$545` 不够门槛)。
-- **命门**:策略「USDC 全买 BTC」与「perp 需 USDC 保证金」在 unified 下互斥;`buy_live_free_usdc` 全额扫买会让首个完整 `HEDGE→UNHEDGE` 轮锁死 perp 开仓。回测币本位口径看不到此约束(perp 名义不占现金)。
-- 当时待决策解法 A(portfolio margin)/B(预留 margin,回回测)/C(加 margin 预留 guard)记于 §6.1;随后已按 C 方案落地,见下一条记录。
+- 暂停主引擎与 split watcher；日报保持只读运行。
+- 平掉错误的真实 BTC 永续多腿 `0.0069 BTC @ 64,757`，orderId `496861807073`。
+- 止血后账户：约 `0.0069071822 UBTC`，BTC LONG=0、SHORT=0、BTC 挂单=0，即保守 base `NAKED_LONG`。
+- 部署前备份：`/home/ubuntu/backups/hl-btc-hodl/pre_base_restore_20260716T070132Z`；完成验收后删除。
 
-### 2026-07-02 HKT：C 方案落地:live 买币前预留 USDC
+本轮修复覆盖上述所有代码路径，并加入 production lock、GAP freeze、真仓前后校验、网络重试、resync 工具及回归测试。
 
-- 新增 `risk.usdc_reserve_ratio`,生产默认 `0.20`;live 买 BTC 前先预留 `ratio × NAV` 的 USDC,只用剩余 `free×0.999 - reserve` 买 UBTC。
-- `_execute_event_live` 两处 live 买币入口均改用同一纯计算 helper;`ratio<=0`/缺省保持旧行为,`min_notional_usd` 与 `max_order_btc` 保护不变。
-- live 启动时若 `0 < usdc_reserve_ratio < 1/(1+leverage)` 会报告 `usdc_reserve_ratio_too_low_for_perp_margin:<ratio>` 告警,不阻断。
-- 裁决:C 方案解决首轮 UNHEDGE 买光 USDC 后 perp 开不出仓的实盘死锁;纸面/回测口径仍待 B 方案建模统一。
+## 9. 运维流程
+
+正常发布：
+
+1. 本地全量测试与静态检查；
+2. commit/push；
+3. 保持交易任务 paused，在 VPS `git pull --ff-only`；
+4. VPS 再跑全量测试；
+5. 读取真实账户，确认 LONG/SHORT/挂单；
+6. resync dry-run，确认跳过区间只有 HOLD 后 apply；
+7. 运行一次 report-only 与日报；
+8. 只恢复主引擎；split watcher、Overlay 保持 paused/disabled；
+9. 观察至少一个完整 tick，再核对 FSM、真仓和 Telegram。
+
+主引擎推荐在 15m 收线后一分钟运行：`1,16,31,46 * * * *`。
+
+验证命令：
+
+```bash
+.venv/bin/python -m pytest tests/ -q
+.venv/bin/python -m compileall bot exchange strategy scripts
+bash -n scripts/*.sh
+```

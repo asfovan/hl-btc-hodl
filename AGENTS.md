@@ -1,81 +1,77 @@
-# AGENTS.md — hl-btc-hodl 规则与现状
+# AGENTS.md — hl-btc-hodl 强制规则
 
 > 改本仓任何东西前先读这里。面向用户的叙述一律用中文。
 
-## P0 前置硬规则（改任何仓内代码/配置/文档**之前**必须执行）
+## P0：生产基线（任何代码、配置、文档、部署都不得偏离）
 
-**先同步再动手**——动笔修改本仓任何文件前,按序:
+`hl-btc-hodl` 生产是 `btc-hodl base` 的 Hyperliquid 镜像，不是 `unhedge_2x`：
 
-1. `git fetch --prune origin`;
-2. 确认本地分支与 upstream 同步:`git status -sb` / `git rev-list --left-right --count @{u}...HEAD`;
-3. **落后(behind)** → 先 `git pull --ff-only` 再开工;
-4. **分叉(ahead+behind 同时非零)/ 合并冲突 / 存在不明本地改动** → **停止,向用户确认**,不擅自 merge/rebase/丢弃。
+- `NAKED_LONG`：只持 UBTC 现货；BTC 永续 LONG=0、SHORT=0。
+- `HEDGED`：保留 UBTC 现货，并持有与现货等额的 BTC 永续 SHORT；LONG=0。
+- 现货永不因状态切换卖出；平空后的可用正 USDC 在保留保证金后买入 UBTC。
+- 禁止生产启用 `unhedge_2x`、`reconcile_overlay`、`naked_stop_intrabar`、split watcher 或独立 Overlay。
+- 信号计算使用 UTC 1D 日线；UI、Telegram 和人工阅读时间显示使用 HKT/UTC+8。不得把显示时区反向写入信号日界。
+- 锁定参数：`base=15m`、`EMA=UTC 1d/21`、`TP=4%`、`SL=3%`、`naked_stop=5%`。
+- committed mainnet 配置必须保留 `execution.production_lock: true`；该锁会拒绝以上任何漂移。
 
-## 项目是什么
+如果代码、配置、文档或运行真仓与上述任一条冲突，立即停止下单并按故障处理；不能用“历史兼容”覆盖 P0。
 
-`hl-btc-hodl` 是 `btc-hodl unhedge_2x` 在 Hyperliquid 上的 BTC-HODL 镜像,跑在 USDC/HL 账户。
+## P0：改动前同步规则
 
-北极星:
+按序执行：
 
-- 维持一笔 BTC 现货/UBTC 底仓。
-- 进攻态:基础 FSM 状态为 `NAKED_LONG`;执行 = 持现货 BTC + 一条固定数量的 1x BTC 永续多腿叠加。
-- 防守态:保留现货 BTC,把多腿叠加换成一条等额 BTC 永续空头对冲(`HEDGED`)。
-- 空头对冲的盈利用来买更多 BTC。现货 BTC 不被策略状态机卖出。
-- 不做 1h 恒定杠杆再平衡。永续叠加在下一次状态转移前是固定数量。
-- FSM 命名与 `btc-hodl` 保持兼容:`NAKED_LONG <-> HEDGED`。不要把 `NAKED_2X` 建模成独立的第三态。
+1. `git fetch --prune origin`；
+2. `git status -sb` 与 `git rev-list --left-right --count @{u}...HEAD`；
+3. behind 时先 `git pull --ff-only`；
+4. ahead+behind、冲突或不明本地改动时停止并向用户确认，不擅自 merge/rebase/丢弃；
+5. 改代码前运行 `.venv/bin/python -m pytest tests/ -q`，保留基线结果。
 
-本仓不是旧的 `hl-btc-lever` V-D bot。V-D 是 `LEVERED <-> FLAT`、U 本位 NAV 导向;本仓是 BTC 库存导向,
-但同样用 USDC/HL 执行账户。
+## 生产运维锚点
 
-## 当前现状
+- VPS SSH 别名：`binance-vps`（songshu 网关宿主）；部署目录：`/home/ubuntu/projects/hl-btc-hodl`。
+- no_agent 主引擎任务：`cc99dedccc43`。
+- no_agent split watcher 任务：`7ab43d92bed1`，生产必须保持 paused。
+- no_agent 只读日报任务：`a797c93f27ad`。
+- 主引擎推荐 cron：`1,16,31,46 * * * *`，命令必须包含主引擎的 `--execute` 第二闸。
+- split watcher 即使被误启动，也必须同时满足 `variant=unhedge_2x` 和 CLI `--execute` 才可能执行；P0 配置会先阻断。
+- 独立 Overlay 在 production lock 下不可启用；历史代码只保留研究兼容，live 还必须通过主引擎 heartbeat。
 
-2026-07-02(灰度运行;VPS songshu 已接 15m engine + 1m split watcher):
+部署或恢复前必须核对真实账户：UBTC 现货存在、BTC LONG=0；NAKED_LONG 时 SHORT=0，HEDGED 时 SHORT≈UBTC；BTC 挂单符合当前状态。不能只看本地 JSON 或 Dashboard。
 
-- 纯状态机逻辑在 `strategy/state_machine.py`;HL 执行已接线于 `bot/state_engine.py` + `bot/hl_order_router.py`,
-  受双闸保护(`--execute` 且 `execution.execution_target=mainnet`),并有 `max_order_btc` 灰度下单上限。
-- `data/fsm_state.json` 只存【当前】FSM 状态。每个 LIVE tick 另会向 `data/nav_snapshots.jsonl` append 一行,
-  并把手工 UBTC 现货买卖同步到 `data/cashflows.jsonl`,供只读 dashboard 画余额曲线/计算币本位 TWR ——
-  见下「Dashboard 遥测与风险口径」。
-- 本仓已有 `scripts/run_state_engine.sh` 与 `scripts/run_split_watcher.sh`;部署口径为 VPS songshu/no_agent:
-  主引擎每 15m 跑一次,split watcher 每分钟启动、内部 5s 轮询。不要擅自扩大仓位上限、改 cron 频率或新增
-  mainnet 执行入口。
-- 当前 live 仍停在首个 `NAKED_LONG` 灰度态;下一步必须实测 `naked_stop` 平多→补空、以及 `UNHEDGE` 平空→买 UBTC→开多全链路。
-- 任何策略/参数改动必须先在 `binance-backtest` 验证。
-- 主策略文档:`docs/hl-btc-hodl-strategy.md`。
+## GAP、网络和成交规则
 
-## Dashboard 遥测与风险口径(改账本 / NAV 前必读)
+- K 线必须连续、新鲜、价格有效；1d open 必须对齐 UTC 00:00。
+- 新 closed bar 超过一根或与 `last_bar_ms` 断档时，整拍 `gap_frozen`：零订单、零 FSM 推进、零维护，禁止按当前价格回放历史信号。
+- 暂停后使用 `python -m scripts.resync_after_pause` 先 dry-run；只有真实仓位符合 base 且所有跳过 bar 都是 HOLD，才允许加 `--apply --confirm-skip-history`。
+- REST/TLS 读取允许有界重试；重试耗尽必须非零退出/显式报错，不得用旧行情、旧余额或猜测值继续下单。
+- production lock 下，下单后必须重读交易所真仓并满足目标状态才可提交 FSM；部分成交只补真实缺口，最终不满足即失败。
+- 本地 FSM 与真仓冲突时 fail-closed；日报仅报告，不自动把异常仓位“解释”为合法状态。
+- 未知 stop 终态不是 filled。不得因订单消失或价格位置推断已触发并制造新空仓。
 
-- **NAV 时序**:每个 LIVE tick,`run_once` 向 `data/nav_snapshots.jsonl` append 一行 —— `{ts, nav, spot_btc, state}`,
-  其中 `nav` = 完整美金 NAV = `equity_usd`(perp `accountValue` + 未质押 free spot USDC)+ UBTC 库存市值。
-  append-only、fail-open(写失败只丢一个点,绝不阻断交易)。dashboard 读它画「BTC Stack & Equity」曲线,并结合
-  BTC cashflow 计算币本位 TWR。**保持 append-only**(不要改成 DB / 整文件原子重写)。
-- **BTC cashflow 时序**:每个 LIVE tick,`run_once` 扫 HL spot fills,把非 bot 自己订单的 UBTC 买/卖写入
-  `data/cashflows.jsonl`(`amount_btc`:买正卖负)。bot 自己的策略买币通过持久化 spot order oid 排除,避免把
-  策略收益再投资误记成外部注资。每行 `source` 保留 coin/side/fee/oid 等审计字段,便于核验 HL 真实 fill。
-  该文件只用于 dashboard 币本位 TWR 剔除外部流入/流出。
-- **USDC 负债账本是策略镜像/诊断口径,不是 HL 真实借款账**。`bot/coin_accounting.py` 里 `ledger.usdc`
-  与 `risk.max_debt_ratio` 建模的是 `btc-hodl unhedge_2x` 的币本位仿真;LIVE 转移保存状态时会持久化这条
-  paper mirror,所以首个转移后它不保证为 0。HL 统一账户下 2x 那条腿是 **perp 保证金/杠杆**,不是借 USDC;
-  真实风险仍以交易所 snapshot、NAV、强平价/保证金为准。dashboard 不能把 `ledger.usdc` 当真实 Hidden Debt。
-- 不要删除 `data/fsm_state.json`。冷启动会用当前价/当前仓位重建 `naked_entry` 或 `hedge_low`;若在深回撤中重建,
-  保护线会整体漂移,必须人工核锚后再继续实盘。
+## 状态与遥测
 
-## 工作约定
+- `data/fsm_state.json` 保存当前 FSM、锚点和游标；不能直接删除。冷启动会漂移锚点。
+- `data/nav_snapshots.jsonl` 与 `data/cashflows.jsonl` 是 append-only 遥测；写失败可 fail-open，但交易真值读取不可 fail-open。
+- `ledger.usdc` 是历史 paper mirror，不是真实 HL 借款或可用余额；live sizing 只认交易所 snapshot。
+- Dashboard 是展示层，不是真值源。状态验收以 HL 账户 snapshot + 本地 FSM 双重核对为准。
 
-- 策略或参数改动必须从 `/home/asfos/projects/binance-backtest` 起步。
-- 未经用户明确批准,不要接 cron 或 mainnet 执行。
-- 新的带日期的文档/回测报告须含 `YYYY-MM-DD_HHMM`;权威主策略文档为 `docs/hl-btc-hodl-strategy.md`。
-- 本仓与 `hl-btc-lever`、`btc-hodl` 保持独立;复制概念,不共享运行时状态。
-- 改代码前用 `python -m pytest tests/` 跑测试。
+## 项目边界
 
-## 仓库地图
+- 纯状态机：`strategy/state_machine.py`。
+- 执行计划：`bot/execution_plan.py`；生产调用必须显式传 `variant=base`。
+- live 编排：`bot/state_engine.py`。
+- 账户/订单适配：`exchange/`。
+- 权威主文档：`docs/hl-btc-hodl-strategy.md`。不要再新增会竞争生产口径的策略说明文档。
+- 参数或策略族变更必须先在 `/home/asfos/projects/binance-backtest` 验证；不得在本仓直接把研究结论改成生产配置。
 
-| 路径 | 用途 |
-| --- | --- |
-| `strategy/` | 纯状态机与模型代码 |
-| `bot/` | 执行引擎(report-only / mainnet 双闸)、配置与状态持久化 |
-| `exchange/` | HL/现货执行适配边界 |
-| `configs/` | 运行时配置模板 |
-| `data/` | 运行时状态(gitignored):`fsm_state.json`(当前 FSM)+ append-only `nav_snapshots.jsonl`(dashboard NAV 遥测)+ `cashflows.jsonl`(BTC 外部流入/流出) |
-| `docs/` | 设计笔记与回测交接记录 |
-| `tests/` | 状态机与持久化测试 |
+## 交付检查
+
+至少执行：
+
+```bash
+.venv/bin/python -m pytest tests/ -q
+.venv/bin/python -m compileall bot exchange strategy scripts
+bash -n scripts/*.sh
+```
+
+部署后先 report-only/日报验收，再只恢复主引擎；split watcher 和独立 Overlay 不随主引擎恢复。

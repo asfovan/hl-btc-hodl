@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 @dataclass
 class HodlLedger:
-    """USDC-account BTC inventory ledger for the btc-hodl unhedge_2x mirror."""
+    """BTC inventory ledger shared by base production and legacy unhedge_2x research."""
 
     spot_btc: float
     usdc: float = 0.0
@@ -138,4 +138,3 @@ class HodlLedger:
             self.funding_total += payment
             self._mark_usdc_min()
         return payment
-

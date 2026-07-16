@@ -2,7 +2,7 @@
 
 Mirrors the sibling btc-hodl `bot/reconcile.py` push pattern: a standalone,
 READ-ONLY reconciler that aligns the local FSM ledger (data/fsm_state.json) with
-Hyperliquid account truth (spot UBTC / 1x BTC perp overlay / uPnL / equity /
+Hyperliquid account truth (spot UBTC / optional historical perp overlay / uPnL / equity /
 liquidation price), folds in the NAV time-series tail, and renders a compact
 plain-text card to stdout. The songshu no_agent cron forwards stdout verbatim to
 Telegram once a day. **It never places orders and never mutates state** — it only
@@ -11,7 +11,7 @@ reads, exactly like the trading engine's report-only path.
 Drift triage (the HL HODL analogue of btc-hodl's reconcile flags):
   - state desync : local FSM state vs the state implied by real positions.
   - spot drift   : ledger spot UBTC vs real spot UBTC balance.
-  - overlay drift: expected 1x perp-long overlay vs the real perp-long size.
+  - perp drift   : base NAKED_LONG must have no perp; HEDGED must short spot 1:1.
   - unexpected short: a NAKED_LONG book that somehow holds a live perp short.
   - liq buffer   : current price distance to the perp liquidation price.
   - stop anchor  : whether the resting naked_stop trigger is still present.
@@ -32,9 +32,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from bot.config import load_config
+from bot.execution_plan import VARIANT_UNHEDGE_2X
 from bot.market_data import load_market_signal
 from bot.overlay_state import OverlayStateStore
-from bot.state_engine import ROOT, _build_runtime, _f, _strategy_params
+from bot.state_engine import ROOT, _build_runtime, _f, _retry_call, _strategy_params, _variant
 from bot.state_store import StateStore
 from exchange.hl_account import HyperliquidAccountMonitor
 from exchange.hl_client import HyperliquidHodlClient
@@ -90,12 +91,14 @@ class DailyReport:
     ledger_spot_btc: float = 0.0
     real_spot_btc: float = 0.0
     spot_diff: float = 0.0
-    # 1x perp-long overlay (the HODL idiom's only perp leg under NAKED_LONG).
+    # Historical unhedge_2x expectation; production base keeps this at zero.
     expected_long_btc: float = 0.0
     real_long_btc: float = 0.0
     long_diff: float = 0.0
     long_entry: float = 0.0
     real_short_btc: float = 0.0
+    expected_short_btc: float = 0.0
+    short_diff: float = 0.0
     perp_upl: float = 0.0
     # Risk + valuation.
     equity_usd: float = 0.0
@@ -105,7 +108,7 @@ class DailyReport:
     naked_entry: float = 0.0
     naked_stop_trigger: float = 0.0
     liq_px: float = 0.0
-    liq_distance: Optional[float] = None  # current price -> liq px (perp long: down)
+    liq_distance: Optional[float] = None  # direction-aware current price -> liq distance
     has_stop_anchor: bool = False
     updated_at: str = ""
     flags: list[str] = field(default_factory=list)
@@ -182,8 +185,19 @@ def _overlay_daily(config: dict[str, Any], *, overlay_account: Any = None,
         return out
 
     try:
-        snap = overlay_account.snapshot(symbol=symbol, spot_token="UBTC")
-        orders = [row for row in (overlay_account.open_orders() or []) if str(row.get("coin") or symbol) == symbol]
+        snap = _retry_call(
+            lambda: overlay_account.snapshot(symbol=symbol, spot_token="UBTC"),
+            attempts=3,
+            backoff_seconds=0.5,
+        )
+        orders = _retry_call(
+            lambda: [
+                row for row in (overlay_account.open_orders() or [])
+                if str(row.get("coin") or symbol) == symbol
+            ],
+            attempts=3,
+            backoff_seconds=0.5,
+        )
     except Exception as exc:  # noqa: BLE001 - report fail-open
         out.flags.append(f"⚠️ overlay account read failed:{type(exc).__name__}: {exc}")
         return out
@@ -209,20 +223,29 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     """Build the read-only reconcile report. Same bootstrap as the engine."""
     execution = config.get("execution", {}) or {}
     params = _strategy_params(config)
+    variant = _variant(config)
     symbol = execution.get("perp_symbol", "BTC")
 
     client, account, info = _build_runtime(config, client, account)
     if signal is None:
         strat = config.get("strategy", {}) or {}
-        signal = load_market_signal(
-            info,
-            symbol=symbol,
-            base_interval=strat.get("base", "15m"),
-            ema_interval=strat.get("ema_timeframe", "1d"),
-            now_ms=now_ms,
+        signal = _retry_call(
+            lambda: load_market_signal(
+                info,
+                symbol=symbol,
+                base_interval=strat.get("base", "15m"),
+                ema_interval=strat.get("ema_timeframe", "1d"),
+                now_ms=now_ms,
+            ),
+            attempts=3,
+            backoff_seconds=1.0,
         )
-    snapshot = account.snapshot(symbol=symbol, spot_token="UBTC")
-    user_state = account.user_state()
+    snapshot = _retry_call(
+        lambda: account.snapshot(symbol=symbol, spot_token="UBTC"),
+        attempts=3,
+        backoff_seconds=0.5,
+    )
+    user_state = _retry_call(account.user_state, attempts=3, backoff_seconds=0.5)
     liq_px = _liq_px(user_state, symbol)
     last_price = signal.last_price
 
@@ -249,12 +272,22 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     st = state.strategy.state
     is_naked = st in (NAKED_LONG, LEGACY_NAKED_2X)
     apparent = HEDGED if snapshot.perp_short_qty > _TOL_BTC else NAKED_LONG
-    expected_long = snapshot.spot_btc * params.long_overlay_mult if is_naked else 0.0
+    expected_long = (
+        snapshot.spot_btc * params.long_overlay_mult
+        if is_naked and variant == VARIANT_UNHEDGE_2X
+        else 0.0
+    )
+    expected_short = snapshot.spot_btc if st == HEDGED else 0.0
     stop_trigger = state.long_stop_trigger or (
         state.strategy.naked_entry * (1.0 - params.naked_stop_frac)
         if state.strategy.naked_entry else 0.0
     )
-    liq_distance = (1.0 - liq_px / last_price) if (liq_px > 0 and last_price > 0) else None
+    if liq_px > 0 and last_price > 0 and snapshot.perp_long_qty > _TOL_BTC:
+        liq_distance = 1.0 - liq_px / last_price
+    elif liq_px > 0 and last_price > 0 and snapshot.perp_short_qty > _TOL_BTC:
+        liq_distance = liq_px / last_price - 1.0
+    else:
+        liq_distance = None
 
     r = DailyReport(
         has_local=True,
@@ -269,6 +302,8 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
         long_diff=expected_long - snapshot.perp_long_qty,
         long_entry=snapshot.perp_long_entry,
         real_short_btc=snapshot.perp_short_qty,
+        expected_short_btc=expected_short,
+        short_diff=expected_short - snapshot.perp_short_qty,
         perp_upl=snapshot.perp_upl,
         equity_usd=snapshot.equity_usd,
         nav_usd=nav_usd,
@@ -290,17 +325,26 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     if abs(r.spot_diff) > _TOL_BTC:
         r.flags.append(f"⚠️ spot drift: ledger {r.ledger_spot_btc:.6f} vs real {r.real_spot_btc:.6f} UBTC "
                        f"(diff {r.spot_diff:+.6f})")
-    if is_naked and abs(r.long_diff) > _TOL_BTC:
-        r.flags.append(f"⚠️ overlay drift: expected 1x long {r.expected_long_btc:.6f} vs real "
+    if is_naked and variant == VARIANT_UNHEDGE_2X and abs(r.long_diff) > _TOL_BTC:
+        r.flags.append(f"⚠️ perp long drift: expected 1x long {r.expected_long_btc:.6f} vs real "
                        f"{r.real_long_btc:.6f} BTC (diff {r.long_diff:+.6f})")
+    if is_naked and variant != VARIANT_UNHEDGE_2X and r.real_long_btc > _TOL_BTC:
+        r.flags.append(f"🚨 unexpected perp long {r.real_long_btc:.6f} BTC on base NAKED_LONG")
     if is_naked and r.real_short_btc > _TOL_BTC:
         r.flags.append(f"🚨 unexpected perp short {r.real_short_btc:.6f} BTC on a NAKED_LONG book")
+    if st == HEDGED and r.real_long_btc > _TOL_BTC:
+        r.flags.append(f"🚨 unexpected perp long {r.real_long_btc:.6f} BTC on a HEDGED book")
+    if st == HEDGED and abs(r.short_diff) > _TOL_BTC:
+        r.flags.append(f"🚨 hedge drift: expected short {r.expected_short_btc:.6f} vs real "
+                       f"{r.real_short_btc:.6f} BTC (diff {r.short_diff:+.6f})")
     if r.liq_distance is not None and 0 <= r.liq_distance <= liq_warn_pct:
         r.flags.append(f"🚨 liq buffer thin: price {r.liq_distance*100:.1f}% above liq {r.liq_px:.1f}")
-    if is_naked and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor:
+    if (is_naked and variant == VARIANT_UNHEDGE_2X
+            and (config.get("strategy") or {}).get("naked_stop_intrabar", False)
+            and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor):
         r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
     if not r.flags:
-        r.flags.append("✅ reconciled (state / spot / overlay / liq buffer all consistent)")
+        r.flags.append("✅ reconciled (state / spot / perp / liq buffer all consistent)")
     return r
 
 
@@ -360,8 +404,9 @@ def render_daily(r: DailyReport) -> str:
                  f"(diff {r.long_diff:+.6f})")
         L.append(f"  entry {_money(r.long_entry, 0)} · uPnL {_money_signed(r.perp_upl)} · "
                  f"liq {_money(r.liq_px, 0)} · price→liq {_pct(r.liq_distance)}")
-    if r.real_short_btc > 0:
-        L.append(f"⚠️ perp short present: {r.real_short_btc:.6f} BTC")
+    if r.expected_short_btc > 0 or r.real_short_btc > 0:
+        L.append(f"perp short: expected {r.expected_short_btc:.6f} / real {r.real_short_btc:.6f} BTC  "
+                 f"(diff {r.short_diff:+.6f})")
     # naked_stop continuation trigger + current EMA-relative context.
     if r.naked_entry > 0:
         gap = (r.naked_stop_trigger / r.last_price - 1.0) if (r.naked_stop_trigger and r.last_price) else None

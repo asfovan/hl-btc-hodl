@@ -158,7 +158,7 @@ def test_overlay_drift_flagged(tmp_path) -> None:
     r = reconcile(config, client=FakeClient(),
                   account=FakeAccount(snap, _user_state(liq="80.0")),
                   signal=_signal(100.0))
-    assert any("overlay drift" in f for f in r.flags)
+    assert any("perp long drift" in f for f in r.flags)
 
 
 def test_state_desync_when_real_short_on_naked_book(tmp_path) -> None:

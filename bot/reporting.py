@@ -81,6 +81,7 @@ _ACTION_ZH = {
     "hedged_hold": "维持",
     "not_ready": "数据未就绪",
     "manual_close_reconcile": "手动平仓对账",
+    "gap_frozen": "GAP冻结",
     "cross_dn": "下穿EMA开空对冲",
     "naked_stop": "续跌开空对冲",
     "hedge_tp": "TP 平空买回",
@@ -115,6 +116,7 @@ def _audit_line(a: Any) -> str:
         "spot_market_buy": "现货买",
         "place_trigger": "挂触发单买" if is_buy else "挂触发单卖",
         "cancel": "撤单",
+        "local_ack": "本地确认",
     }.get(a.get("method", ""))
     if verb is None:
         return str(a)  # unexpected shape -> raw, nothing lost
@@ -128,6 +130,8 @@ def _audit_line(a: Any) -> str:
     oid = a.get("ordId") or a.get("oid") or kw.get("oid")
     if oid:
         parts.append(f"oid={oid}")
+    if a.get("method") == "local_ack" and kw.get("note"):
+        parts.append(str(kw["note"]))
     if a.get("skipped"):
         parts.append(f"跳过({a['skipped']})")
     return " ".join(parts)
