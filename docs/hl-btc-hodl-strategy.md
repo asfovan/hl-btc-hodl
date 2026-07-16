@@ -293,7 +293,7 @@ BTC LTV=`0.5`、清算阈值=`0.75`、BTC/ETH 首档 MMR=`1.25%/2.0%`、maintena
 - 保留真实保证金门：下一次 BTC full-short 初始保证金 + ETH 5x 初始保证金 + `$10` 缓冲；
 - 在真实 entry、TP1/TP2/TP3、SL、暂停恢复全部验收前，不得称为生产赢家或扩大仓位。
 
-截至 2026-07-16，代码与单元/集成测试阶段已完成：全仓 `148 passed`，并覆盖 BTC/ETH 同账户 snapshot、
+截至 2026-07-16，代码与单元/集成测试阶段已完成：全仓 `149 passed`，并覆盖 BTC/ETH 同账户 snapshot、
 BTC 市值 sizing、cross leverage、专用 heartbeat、HEDGED 禁入、GAP 不续租、Unified/PM ratio、USDC 储备、
 人工订单冻结、共享账户锁、partial TP 与 SL new-first。该结果只证明工程 gate 已实现，不等于实盘状态机已验收。
 
