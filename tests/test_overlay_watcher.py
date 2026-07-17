@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import yaml
 
+from bot.config import DEFAULT_CONFIG
 from bot.overlay_leg import run_once
 from bot.overlay_watcher import nonblocking_lock
 
@@ -15,6 +16,13 @@ def test_overlay_run_once_disabled_skips_without_runtime(tmp_path) -> None:
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
 
     out = run_once(str(path), execute=False)
+
+    assert "overlay skipped" in out
+    assert "overlay disabled" in out
+
+
+def test_committed_production_overlay_skips_even_with_execute_gate() -> None:
+    out = run_once(str(DEFAULT_CONFIG), execute=True)
 
     assert "overlay skipped" in out
     assert "overlay disabled" in out

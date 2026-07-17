@@ -4,7 +4,7 @@ import copy
 
 import pytest
 
-from bot.config import validate_config
+from bot.config import DEFAULT_CONFIG, load_config, validate_config
 
 
 def _production() -> dict:
@@ -21,13 +21,12 @@ def _production() -> dict:
             "tp_pct": 4.0,
             "sl_pct": 3.0,
             "naked_stop_pct": 5.0,
-            "overlay": {"enable": True},
+            "overlay": {"enable": False},
         },
         "risk": {
             "reconcile_overlay": False,
             "min_notional_usd": 10.0,
             "usdc_reserve_ratio": 0.2,
-            "max_overlay_entry_account_ratio": 0.70,
         },
     }
 
@@ -37,12 +36,10 @@ def test_production_profile_accepts_locked_unhedge_split() -> None:
     assert validate_config(cfg) is cfg
 
 
-@pytest.mark.parametrize(("key", "value"), [("mult", 0.10), ("leverage", 5)])
-def test_production_lock_rejects_overlay_size_or_leverage_drift(key: str, value) -> None:
-    cfg = copy.deepcopy(_production())
-    cfg["strategy"]["overlay"][key] = value
-    with pytest.raises(ValueError, match="production-locked"):
-        validate_config(cfg)
+def test_committed_production_config_keeps_eth_overlay_disabled() -> None:
+    cfg = load_config(DEFAULT_CONFIG)
+    assert cfg["strategy"]["variant"] == "unhedge_2x"
+    assert cfg["strategy"]["overlay"]["enable"] is False
 
 
 @pytest.mark.parametrize(
@@ -51,9 +48,8 @@ def test_production_lock_rejects_overlay_size_or_leverage_drift(key: str, value)
         ("strategy", "variant", "base"),
         ("strategy", "base", "1h"),
         ("strategy", "ema_timeframe", "4h"),
-        ("strategy", "overlay", {"enable": False}),
+        ("strategy", "overlay", {"enable": True}),
         ("risk", "reconcile_overlay", True),
-        ("risk", "max_overlay_entry_account_ratio", 0.71),
     ],
 )
 def test_production_lock_rejects_strategy_drift(section: str, key: str, value) -> None:

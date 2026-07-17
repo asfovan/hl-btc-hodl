@@ -133,16 +133,8 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
             "strategy.sl_pct": (float(strategy["sl_pct"]), 3.0),
             "strategy.naked_stop_pct": (float(strategy["naked_stop_pct"]), 5.0),
             "risk.reconcile_overlay": (risk.get("reconcile_overlay", False), False),
-            "risk.max_overlay_entry_account_ratio": (overlay_account_ratio, 0.70),
-            "strategy.overlay.enable": (overlay.get("enable", False), True),
+            "strategy.overlay.enable": (overlay.get("enable", False), False),
             "strategy.overlay.symbol": (str(overlay.get("symbol") or "ETH"), "ETH"),
-            "strategy.overlay.account_scope": (str(overlay.get("account_scope") or "main"), "main"),
-            "strategy.overlay.drop_trigger": (drop, 0.10),
-            "strategy.overlay.mult": (mult, 1.0),
-            "strategy.overlay.sl": (sl, 0.05),
-            "strategy.overlay.allow_entry_when_hedged": (overlay.get("allow_entry_when_hedged", False), False),
-            "strategy.overlay.require_main_engine": (overlay.get("require_main_engine", True), True),
-            "strategy.overlay.leverage": (float(overlay.get("leverage", 10)), 10.0),
         }
         for name, (actual, expected) in locked.items():
             if actual != expected:

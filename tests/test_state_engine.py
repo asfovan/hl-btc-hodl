@@ -203,7 +203,7 @@ def _production_config(tmp_path: Path) -> Path:
     text = cfg.read_text(encoding="utf-8")
     text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
     text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
-    text = text.replace("  naked_stop_pct: 5.0", "  naked_stop_pct: 5.0\n  overlay:\n    enable: true")
+    text = text.replace("  naked_stop_pct: 5.0", "  naked_stop_pct: 5.0\n  overlay:\n    enable: false")
     cfg.write_text(text, encoding="utf-8")
     return cfg
 

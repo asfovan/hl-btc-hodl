@@ -1,15 +1,15 @@
 # hl-btc-hodl ETH Overlay（同账户 CROSS / 未来 PM）开发改造方案
 
-> 状态：**首轮组合回测、代码改造和 unified report-only 已完成；动态 sizing 小资金灰度已上线，当前 FLAT 并挂自然回撤 ETH entry**。
+> 状态：**历史开发方案；2026-07-17 起生产 ETH Overlay 已全面关闭，本文不再代表生产配置。**
 >
 > 本文是开发/改造方案，不是新的权威策略裁决。当前生产仍以
-> `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：BTC 仍为 `base`，ETH Overlay 进入同账户小资金灰度，
-> BTC split watcher 禁用。回测、代码和 report-only 结论已同步到主文档第 3 章。
+> `docs/hl-btc-hodl-strategy.md` 和 `AGENTS.md` 为准：当前 BTC 为 `unhedge_2x split`，ETH Overlay
+> `enable=false`，ETH watcher paused。回测、代码和 report-only 结论已同步到主文档第 3 章。
 >
 > 提案日期：2026-07-16 HKT。
 >
-> **2026-07-17 生产覆盖：**用户确认恢复原 Overlay 的 `1.0x SPOT BTC` 定义，并将 ETH cross
-> 杠杆改为 `10x`；本文其余 `0.10x/5x` 内容仅保留为此前灰度方案记录，不再代表生产配置。
+> **2026-07-17 最终生产覆盖：**`1.0x/10x` 曾短暂恢复，随后根据生产同构复核由用户确认关闭全部
+> ETH Overlay 功能；本文所有 Overlay 参数均只保留为历史记录。
 
 ## 0. 本方案的核心裁决
 

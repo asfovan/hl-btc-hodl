@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# songshu no-agent wrapper: same-account ETH Overlay production watcher.
-# Both this explicit --execute gate and the production config/heartbeat/risk
-# gates must pass before any entry order can be created.
+# Retired production wrapper retained for audit/recovery only.
+# The no_agent job must stay paused and committed production config hard-locks
+# strategy.overlay.enable=false, so accidental invocation exits as disabled.
 set -euo pipefail
 exec /home/ubuntu/projects/hl-btc-hodl/scripts/run_overlay_watcher.sh --execute

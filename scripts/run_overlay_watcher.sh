@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Production same-main-account ETH cross Overlay watcher. Live entry requires
-# a recent dedicated main heartbeat plus account-mode and reserve gates.
-# Intended for a per-minute songshu
-# no_agent cron; the inner loop polls every few seconds and exits before the
-# next cron fire.
+# Historical same-main-account ETH cross Overlay watcher. Production has
+# strategy.overlay.enable=false and keeps its no_agent task paused. This runner
+# remains for tests/research and must return disabled before constructing live
+# runtime when invoked with the committed production config.
 #
 # Three locks: wrapper anti-overlap, Python watcher anti-overlap, and the shared
 # BTC-main/ETH-Overlay account lock (default state_engine lock). The two watcher

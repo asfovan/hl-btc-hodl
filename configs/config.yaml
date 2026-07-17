@@ -28,21 +28,9 @@ strategy:
   naked_stop_pct: 5.0
   # unhedge_2x 固有语义：盘中 stop 先 reduce-only 平 LONG，split watcher 确认 filled 后补齐 SHORT。
   overlay:
-    # 原 Overlay 定义：ETH 名义严格等于 1.0 × UBTC 市值。
-    enable: true
+    # 2026-07-17 生产裁决：ETH Overlay 全面关闭；仅保留 ETH/FSM 路径供只读审计历史状态。
+    enable: false
     symbol: ETH
-    account_scope: main
-    require_main_engine: true
-    main_engine_max_age_seconds: 1200
-    allow_entry_when_hedged: false
-    drop_trigger: 0.10
-    mult: 1.0
-    sl: 0.05
-    tp_ladder: [1.0, 1.5, 2.0]
-    tp_splits: [0.50, 0.25, 0.25]
-    leverage: 10
-    sizing_basis: btc_spot_market_value
-    min_operational_buffer_usd: 10.0
     state_path: data/eth_overlay_state.json
     nav_store: data/eth_overlay_nav.jsonl
 
@@ -50,8 +38,6 @@ risk:
   # 仅供显式修复缺失 LONG；常态生产关闭，状态切换本身会建仓。
   reconcile_overlay: false
   max_debt_ratio: 0.60
-  # ETH Overlay 仅允许 unified 账户；新入场时维护保证金占真实 USDC 的比例上限。
-  max_overlay_entry_account_ratio: 0.70
   min_notional_usd: 10.0
   # live 买 BTC 前预留占 NAV 的此比例 USDC,作下一次 short hedge 保证金垫。
   # reserve_usd = usdc_reserve_ratio * NAV; 可买 USDC = free*0.999 - reserve_usd。
