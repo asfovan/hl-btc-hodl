@@ -13,6 +13,33 @@
 > [`2026-07-16_1640_eth_overlay_pm_dev_plan.md`](2026-07-16_1640_eth_overlay_pm_dev_plan.md)，
 > 该提案不覆盖本文与 `AGENTS.md` 的现行生产基线。
 
+## 开篇：Hyperliquid BTC 抵押、LTV 与清算阈值（2026-07-17 核定）
+
+必须先区分当前生产的 Unified Account 与未来可能启用的 Portfolio Margin（PM）：
+
+- **当前生产仍是 `unified`，不是 PM**。bot 实际持有的是 `UBTC/USDC` 现货；永续 cross 保证金来自
+  共享 USDC。当前模式下 UBTC 不直接作为 BTC/ETH 永续的抵押品，因此就“UBTC 直接抵押永续”而言，
+  当前有效抵押率为 **0%**。不得因账户里有 UBTC 就减少 `usdc_reserve_ratio` 或扩大永续仓位。
+- **只有迁移 PM 且该 BTC spot 被实时账户元数据确认属于 eligible BTC collateral 后**，才可使用 HL
+  官方 BTC 借贷参数。官方文档使用名称 `BTC`；不能仅凭 `HBTC`/`UBTC` 的展示名称推定已经具备 PM
+  抵押资格。
+- **PM 的 BTC 最大借款 LTV 为 50%**：`LTV=0.5`，即 `$100` 合格 BTC 抵押品最多支持约 `$50`
+  自动借款。LTV 是开单/借款上限，不是抵押品按 50% 永久计价，也不是清算触发点。
+- **BTC 清算阈值为 75%**：HL 明确定义
+  `liquidation_threshold = 0.5 + 0.5×LTV`，故 BTC 为 `0.5+0.5×0.5=0.75`。
+  75% 不是“可借 75%”；它是在 50% 初始借款上限与清算之间留下的缓冲。简化示例中，`$100` BTC
+  借 `$50` 后，若债务不变而 BTC 跌到约 `$66.67`，则 `50/66.67≈75%`。
+- **实际 PM 清算仍是全账户公式**：账户在 `portfolio_margin_ratio>0.95` 时进入可清算状态，计算同时包含
+  cross perp 维持保证金、各资产借款本金与利息、其他仓位 PnL、borrow/supply cap、oracle price 和
+  `min_borrow_offset=20 USDC`。因此 75% 只能称为 BTC 的 liquidation threshold，不能单独当作账户强平线。
+- **不能把 HL 75% 与 OKX 98% 直接等同**：OKX 98% 是抵押价值 `discountRate`；HL 50% 是借款 LTV，
+  75% 是清算阈值，字段和用途不同。若仅作压力测试，可把 75% 理解为 BTC 对清算价值的保守折算代理，
+  但实盘必须以 HL 的完整 portfolio margin snapshot 为准。
+
+官方依据：<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/portfolio-margin>。
+在 PM 资格、账户模式、BTC eligibility 和真实 snapshot 全部验收前，本仓继续执行当前 unified/USDC
+保证金纪律，不得提前把 UBTC 当作 75% 抵押品。
+
 ---
 
 ## 0. 一句话定义（北极星）
