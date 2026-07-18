@@ -82,6 +82,7 @@ _ACTION_ZH = {
     "not_ready": "数据未就绪",
     "manual_close_reconcile": "手动平仓对账",
     "gap_frozen": "GAP冻结",
+    "gap_auto_recovered": "GAP自愈",
     "cross_dn": "下穿EMA开空对冲",
     "naked_stop": "续跌开空对冲",
     "hedge_tp": "TP 平空买回",

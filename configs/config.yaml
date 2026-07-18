@@ -16,6 +16,10 @@ execution:
   cashflow_lookback_days: 3
   main_heartbeat_path: data/main_engine_heartbeat.json
   leverage: 10
+  # GAP 自愈只允许跳过完整、连续且逐根判定为 HOLD 的短窗口；恢复当轮零下单。
+  gap_auto_recovery:
+    enabled: true
+    max_hold_bars: 8
 
 strategy:
   # 生产定档 = unhedge_2x split：NAKED_LONG 持 UBTC + 等额 BTC LONG，HEDGED 持 UBTC + 等额 BTC SHORT。

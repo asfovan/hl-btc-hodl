@@ -10,16 +10,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from bot.config import load_config
+from bot.gap_recovery import assess_hold_history, backup_state_file, operational_truth_error
 from bot.market_data import load_market_signals
 from bot.state_engine import (
     ROOT,
+    _base_interval_ms,
     _build_runtime,
     _position_invariant_errors,
     _retry_call,
@@ -27,8 +27,6 @@ from bot.state_engine import (
     _variant,
 )
 from bot.state_store import StateStore
-from strategy.models import HOLD
-from strategy.state_machine import decide, update_hedge_low
 
 
 def _json_default(value: Any) -> str:
@@ -58,11 +56,18 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
         backoff_seconds=1.0,
     )
     latest = signals[-1]
-    snapshot = _retry_call(
-        lambda: account.snapshot(symbol=symbol, spot_token="UBTC"),
+    if not hasattr(account, "snapshot_many") or not hasattr(account, "open_orders"):
+        raise RuntimeError("exchange truth reader lacks snapshot_many/open_orders")
+    snapshots = _retry_call(
+        lambda: account.snapshot_many(symbols=(symbol, "ETH"), spot_token="UBTC"),
         attempts=3,
         backoff_seconds=0.5,
     )
+    if not isinstance(snapshots, dict) or symbol not in snapshots or "ETH" not in snapshots:
+        raise RuntimeError("exchange truth snapshot incomplete")
+    snapshot = snapshots[symbol]
+    eth_snapshot = snapshots["ETH"]
+    open_orders = _retry_call(lambda: account.open_orders(), attempts=3, backoff_seconds=0.5)
 
     state_path = Path(execution.get("state_path") or (ROOT / "data" / "fsm_state.json"))
     if not state_path.exists():
@@ -76,34 +81,25 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     )
     if invariant_errors:
         raise RuntimeError(f"exchange truth is not canonical {variant}:" + ",".join(invariant_errors))
+    truth_error = operational_truth_error(
+        state,
+        btc=snapshot,
+        eth=eth_snapshot,
+        open_orders=open_orders or [],
+    )
+    if truth_error:
+        raise RuntimeError(f"exchange truth blocks cursor recovery:{truth_error}")
 
     skipped = [signal for signal in signals if signal.bar_open_ms > state.last_bar_ms]
-    probe_strategy = replace(state.strategy)
-    transitions: list[dict[str, Any]] = []
     params = _strategy_params(config)
-    for signal in skipped:
-        probe_strategy = update_hedge_low(probe_strategy, signal.close)
-        decision = decide(
-            probe_strategy,
-            close=signal.close,
-            prev_close=signal.prev_close,
-            ema=signal.ema,
-            prev_ema=signal.prev_ema,
-            params=params,
-        )
-        if decision.action != HOLD:
-            transitions.append(
-                {
-                    "bar_open_ms": signal.bar_open_ms,
-                    "action": decision.action,
-                    "reason": decision.reason,
-                }
-            )
-            break
-    if transitions:
-        raise RuntimeError(
-            "refusing to skip a historical transition:" + json.dumps(transitions[0], ensure_ascii=False)
-        )
+    assessment = assess_hold_history(
+        state,
+        skipped,
+        params=params,
+        base_ms=_base_interval_ms(config),
+    )
+    if not assessment.eligible:
+        raise RuntimeError(f"refusing to skip history:{assessment.reason}")
 
     result: dict[str, Any] = {
         "mode": "apply" if apply else "dry_run",
@@ -120,10 +116,8 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     if not apply:
         return result
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = state_path.with_name(f"{state_path.name}.pre_resync_{stamp}.bak")
-    shutil.copy2(state_path, backup)
-    state.strategy = probe_strategy
+    backup = backup_state_file(state_path, label="pre_resync")
+    state.strategy = assessment.strategy
     state.last_bar_ms = latest.bar_open_ms
     state.ema_i = latest.ema
     state.c_i = latest.close

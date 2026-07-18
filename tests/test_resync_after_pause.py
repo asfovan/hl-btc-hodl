@@ -14,7 +14,18 @@ class _Account:
             spot_btc=1.0,
             perp_long_qty=1.0,
             perp_long_entry=100.0,
+            account_mode="unified",
+            long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
         )
+
+    def snapshot_many(self, **kwargs):
+        return {
+            "BTC": self.snapshot(),
+            "ETH": AccountSnapshot(symbol="ETH", account_mode="unified"),
+        }
+
+    def open_orders(self):
+        return [{"coin": "BTC", "oid": 999}]
 
 
 def test_resync_preserves_split_anchor_and_migrates_v1_to_v2(monkeypatch, tmp_path) -> None:
@@ -30,7 +41,7 @@ def test_resync_preserves_split_anchor_and_migrates_v1_to_v2(monkeypatch, tmp_pa
         "bot_spot_oids": [11],
     }), encoding="utf-8")
     signal = MarketSignal(
-        bar_open_ms=2000,
+        bar_open_ms=901000,
         prev_close=101.0,
         close=101.0,
         prev_ema=100.0,
@@ -41,12 +52,12 @@ def test_resync_preserves_split_anchor_and_migrates_v1_to_v2(monkeypatch, tmp_pa
     monkeypatch.setattr(resync_mod, "load_market_signals", lambda *args, **kwargs: [signal])
 
     dry = resync_mod.resync(str(cfg), apply=False, confirmed=False)
-    assert dry["new_last_bar_ms"] == 2000
+    assert dry["new_last_bar_ms"] == 901000
     assert json.loads(state_path.read_text(encoding="utf-8"))["ledger"]["usdc"] == -50.0
 
     applied = resync_mod.resync(str(cfg), apply=True, confirmed=True)
     saved = json.loads(state_path.read_text(encoding="utf-8"))
-    assert applied["new_last_bar_ms"] == 2000
+    assert applied["new_last_bar_ms"] == 901000
     assert saved["schema_version"] == 2
     assert "ledger" not in saved
     assert saved["long_stop_oid"] == 999

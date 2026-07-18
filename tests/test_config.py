@@ -13,6 +13,7 @@ def _production() -> dict:
             "execution_target": "mainnet",
             "production_lock": True,
             "leverage": 10,
+            "gap_auto_recovery": {"enabled": True, "max_hold_bars": 8},
         },
         "strategy": {
             "variant": "unhedge_2x",
@@ -40,6 +41,30 @@ def test_committed_production_config_keeps_eth_overlay_disabled() -> None:
     cfg = load_config(DEFAULT_CONFIG)
     assert cfg["strategy"]["variant"] == "unhedge_2x"
     assert cfg["strategy"]["overlay"]["enable"] is False
+    assert cfg["execution"]["gap_auto_recovery"] == {"enabled": True, "max_hold_bars": 8}
+
+
+def test_production_gap_auto_recovery_is_limited_to_eight_bars() -> None:
+    cfg = copy.deepcopy(_production())
+    cfg["execution"]["gap_auto_recovery"]["max_hold_bars"] = 9
+    with pytest.raises(ValueError, match="production-limited to 8"):
+        validate_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ({"enabled": "yes", "max_hold_bars": 8}, "enabled must be boolean"),
+        ({"enabled": True, "max_hold_bars": 1}, "must be >= 2"),
+        ({"enabled": True, "max_hold_bars": 2.5}, "must be an integer"),
+    ],
+)
+def test_gap_auto_recovery_config_validation(value, message: str) -> None:
+    cfg = copy.deepcopy(_production())
+    cfg["execution"]["production_lock"] = False
+    cfg["execution"]["gap_auto_recovery"] = value
+    with pytest.raises(ValueError, match=message):
+        validate_config(cfg)
 
 
 @pytest.mark.parametrize(

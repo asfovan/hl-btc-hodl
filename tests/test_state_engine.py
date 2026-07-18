@@ -31,18 +31,28 @@ def _seed_naked_state(cfg_path: Path, *, long_stop_trigger: float, naked_entry: 
     )
 
 
-def _config(tmp_path: Path, *, execution_target: str = "none") -> Path:
+def _config(
+    tmp_path: Path,
+    *,
+    execution_target: str = "none",
+    production_lock: bool = False,
+    auto_gap: bool = False,
+) -> Path:
     path = tmp_path / "config.yaml"
     state_path = tmp_path / "state.json"
     path.write_text(
         f"""
 execution:
   execution_target: {execution_target}
+  production_lock: {str(production_lock).lower()}
   env_path: unused.env
   spot_symbol: UBTC/USDC
   perp_symbol: BTC
   state_path: "{state_path}"
   leverage: 10
+  gap_auto_recovery:
+    enabled: {str(auto_gap).lower()}
+    max_hold_bars: 8
 strategy:
   variant: unhedge_2x
   symbol: BTC
@@ -52,7 +62,7 @@ strategy:
   sl_pct: 3.0
   naked_stop_pct: 5.0
 risk:
-  reconcile_overlay: true
+  reconcile_overlay: {str(not production_lock).lower()}
   max_debt_ratio: 0.60
   min_notional_usd: 10.0
 hyperliquid:
@@ -102,6 +112,25 @@ class FakeAccount:
 
     def order_status(self, oid):
         return self._order_status
+
+
+class RecoveryAccount(FakeAccount):
+    def __init__(
+        self,
+        btc: AccountSnapshot,
+        *,
+        eth: AccountSnapshot | None = None,
+        open_orders: list[dict] | None = None,
+    ) -> None:
+        super().__init__(btc)
+        self.eth = eth or AccountSnapshot(symbol="ETH", account_mode="unified")
+        self.orders = list(open_orders or [])
+
+    def snapshot_many(self, **kwargs):
+        return {"BTC": self.snap, "ETH": self.eth}
+
+    def open_orders(self):
+        return list(self.orders)
 
 
 class SequenceAccount:
@@ -199,10 +228,8 @@ def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
 
 
 def _production_config(tmp_path: Path) -> Path:
-    cfg = _config(tmp_path, execution_target="mainnet")
+    cfg = _config(tmp_path, execution_target="mainnet", production_lock=True)
     text = cfg.read_text(encoding="utf-8")
-    text = text.replace("execution_target: mainnet", "execution_target: mainnet\n  production_lock: true")
-    text = text.replace("reconcile_overlay: true", "reconcile_overlay: false")
     text = text.replace("  naked_stop_pct: 5.0", "  naked_stop_pct: 5.0\n  overlay:\n    enable: false")
     cfg.write_text(text, encoding="utf-8")
     return cfg
@@ -720,6 +747,239 @@ def test_live_gap_freezes_overlay_without_renewing_success_heartbeat(monkeypatch
     assert heartbeat["successful_at_ms"] == 1500
     assert heartbeat["new_risk_allowed"] is False
     assert heartbeat["bar_open_ms"] == 3000
+
+
+def test_live_gap_auto_recovers_hold_only_then_next_tick_renews_heartbeat(monkeypatch, tmp_path) -> None:
+    cfg = _config(
+        tmp_path,
+        execution_target="mainnet",
+        production_lock=True,
+        auto_gap=True,
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 110.0,
+                         "hedge_entry": 100.0, "hedge_low": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    heartbeat_path = tmp_path / "main_engine_heartbeat.json"
+    heartbeat_path.write_text(
+        json.dumps({
+            "successful_at_ms": 1500,
+            "fsm_state": "HEDGED",
+            "bar_open_ms": 1000,
+            "new_risk_allowed": True,
+            "account_mode": "unified",
+        }),
+        encoding="utf-8",
+    )
+    base_ms = 15 * 60_000
+    signals = [
+        MarketSignal(bar_open_ms=1000 + base_ms, prev_close=100.0, close=99.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+        MarketSignal(bar_open_ms=1000 + 2 * base_ms, prev_close=99.0, close=98.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+    ]
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: signals)
+    client = FakeClient()
+    account = RecoveryAccount(AccountSnapshot(
+        symbol="BTC",
+        spot_btc=1.0,
+        perp_short_qty=1.0,
+        perp_short_entry=100.0,
+        account_mode="unified",
+    ))
+
+    out = run_once(str(cfg), execute=True, client=client, account=account, now_ms=2_000_000)
+
+    assert "GAP自愈" in out
+    assert "gap_auto_recovered:new_bars=2" in out
+    assert client.calls == []
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["last_bar_ms"] == 1000 + 2 * base_ms
+    assert saved["strategy"]["hedge_low"] == 98.0
+    assert len(list(tmp_path.glob("state.json.pre_auto_gap_*.bak"))) == 1
+    heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+    assert heartbeat["successful_at_ms"] == 1500
+    assert heartbeat["new_risk_allowed"] is False
+
+    next_signal = MarketSignal(
+        bar_open_ms=1000 + 3 * base_ms,
+        prev_close=98.0,
+        close=98.5,
+        prev_ema=105.0,
+        ema=105.0,
+        last_price=98.5,
+    )
+    out = run_once(
+        str(cfg),
+        execute=True,
+        client=client,
+        account=account,
+        signal=next_signal,
+        now_ms=3_000_000,
+    )
+    assert "GAP自愈" not in out
+    heartbeat = json.loads(heartbeat_path.read_text(encoding="utf-8"))
+    assert heartbeat["successful_at_ms"] == 3_000_000
+    assert heartbeat["new_risk_allowed"] is True
+
+
+def test_gap_auto_recovery_refuses_historical_transition(monkeypatch, tmp_path) -> None:
+    cfg = _config(
+        tmp_path,
+        execution_target="mainnet",
+        production_lock=True,
+        auto_gap=True,
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 110.0,
+                         "hedge_entry": 100.0, "hedge_low": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    before = state_path.read_bytes()
+    base_ms = 15 * 60_000
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: [
+        MarketSignal(bar_open_ms=1000 + base_ms, prev_close=100.0, close=104.0,
+                     prev_ema=105.0, ema=105.0, last_price=104.0),
+        MarketSignal(bar_open_ms=1000 + 2 * base_ms, prev_close=104.0, close=104.0,
+                     prev_ema=105.0, ema=105.0, last_price=104.0),
+    ])
+    account = RecoveryAccount(AccountSnapshot(
+        symbol="BTC", spot_btc=1.0, perp_short_qty=1.0, account_mode="unified",
+    ))
+
+    out = run_once(str(cfg), execute=True, client=FakeClient(), account=account, now_ms=2_000_000)
+
+    assert "GAP冻结" in out
+    assert "historical_transition" in out
+    assert state_path.read_bytes() == before
+    assert not list(tmp_path.glob("state.json.pre_auto_gap_*.bak"))
+
+
+def test_gap_auto_recovery_never_mutates_report_only(monkeypatch, tmp_path) -> None:
+    cfg = _config(
+        tmp_path,
+        execution_target="mainnet",
+        production_lock=True,
+        auto_gap=True,
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 110.0,
+                         "hedge_entry": 100.0, "hedge_low": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    before = state_path.read_bytes()
+    base_ms = 15 * 60_000
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: [
+        MarketSignal(bar_open_ms=1000 + base_ms, prev_close=100.0, close=99.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+        MarketSignal(bar_open_ms=1000 + 2 * base_ms, prev_close=99.0, close=98.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+    ])
+    account = RecoveryAccount(AccountSnapshot(
+        symbol="BTC", spot_btc=1.0, perp_short_qty=1.0, account_mode="unified",
+    ))
+
+    out = run_once(str(cfg), client=FakeClient(), account=account, now_ms=2_000_000)
+
+    assert "GAP冻结" in out
+    assert "GAP自愈" not in out
+    assert state_path.read_bytes() == before
+
+
+def test_gap_auto_recovery_accepts_naked_long_only_with_matching_stop(monkeypatch, tmp_path) -> None:
+    cfg = _config(
+        tmp_path,
+        execution_target="mainnet",
+        production_lock=True,
+        auto_gap=True,
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
+                         "hedge_entry": 0.0, "hedge_low": 0.0},
+            "last_bar_ms": 1000,
+            "long_stop_oid": 999,
+            "long_stop_qty": 1.0,
+            "long_stop_trigger": 95.0,
+        }),
+        encoding="utf-8",
+    )
+    base_ms = 15 * 60_000
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: [
+        MarketSignal(bar_open_ms=1000 + base_ms, prev_close=101.0, close=101.0,
+                     prev_ema=100.0, ema=100.0, last_price=101.0),
+        MarketSignal(bar_open_ms=1000 + 2 * base_ms, prev_close=101.0, close=102.0,
+                     prev_ema=100.0, ema=100.0, last_price=102.0),
+    ])
+    stop = {"oid": 999, "trigger_px": 95.0, "sz": 1.0}
+    account = RecoveryAccount(
+        AccountSnapshot(
+            symbol="BTC",
+            spot_btc=1.0,
+            perp_long_qty=1.0,
+            perp_long_entry=100.0,
+            account_mode="unified",
+            long_stops=(stop,),
+        ),
+        open_orders=[{"coin": "BTC", "oid": 999}],
+    )
+    client = FakeClient()
+
+    out = run_once(str(cfg), execute=True, client=client, account=account, now_ms=2_000_000)
+
+    assert "GAP自愈" in out
+    assert client.calls == []
+    assert json.loads(state_path.read_text(encoding="utf-8"))["last_bar_ms"] == 1000 + 2 * base_ms
+
+
+def test_gap_auto_recovery_backup_failure_keeps_gap_frozen(monkeypatch, tmp_path) -> None:
+    cfg = _config(
+        tmp_path,
+        execution_target="mainnet",
+        production_lock=True,
+        auto_gap=True,
+    )
+    state_path = tmp_path / "state.json"
+    state_path.write_text(
+        json.dumps({
+            "strategy": {"state": "HEDGED", "naked_entry": 110.0,
+                         "hedge_entry": 100.0, "hedge_low": 100.0},
+            "last_bar_ms": 1000,
+        }),
+        encoding="utf-8",
+    )
+    before = state_path.read_bytes()
+    base_ms = 15 * 60_000
+    monkeypatch.setattr(se, "load_market_signals", lambda *args, **kwargs: [
+        MarketSignal(bar_open_ms=1000 + base_ms, prev_close=100.0, close=99.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+        MarketSignal(bar_open_ms=1000 + 2 * base_ms, prev_close=99.0, close=98.0,
+                     prev_ema=105.0, ema=105.0, last_price=98.0),
+    ])
+    monkeypatch.setattr(se, "backup_state_file", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")))
+    account = RecoveryAccount(AccountSnapshot(
+        symbol="BTC", spot_btc=1.0, perp_short_qty=1.0, account_mode="unified",
+    ))
+
+    out = run_once(str(cfg), execute=True, client=FakeClient(), account=account, now_ms=2_000_000)
+
+    assert "GAP冻结" in out
+    assert "auto_recovery_failed:OSError:disk full" in out
+    assert state_path.read_bytes() == before
 
 
 def test_run_once_report_only_reconciles_missing_naked_overlay(tmp_path) -> None:

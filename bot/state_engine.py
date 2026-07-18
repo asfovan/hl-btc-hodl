@@ -20,6 +20,7 @@ from bot.execution_plan import (
     long_stop_intent,
     split_fired,
 )
+from bot.gap_recovery import assess_hold_history, backup_state_file, operational_truth_error
 from bot.hl_order_router import execute_routes, route_intents
 from bot.market_data import MarketSignal, load_market_signal, load_market_signals
 from bot.main_heartbeat import MainEngineHeartbeat, MainEngineHeartbeatStore
@@ -244,6 +245,25 @@ def _base_interval_ms(cfg: dict[str, Any]) -> int:
     if unit == "d":
         return value * 24 * 60 * 60_000
     return 15 * 60_000
+
+
+def _gap_auto_recovery_settings(cfg: dict[str, Any]) -> tuple[bool, int]:
+    raw = ((cfg.get("execution") or {}).get("gap_auto_recovery") or {})
+    return bool(raw.get("enabled", False)), int(raw.get("max_hold_bars", 8))
+
+
+def _gap_recovery_truth(account: Any) -> tuple[AccountSnapshot, AccountSnapshot, list[dict[str, Any]]]:
+    if not hasattr(account, "snapshot_many") or not hasattr(account, "open_orders"):
+        raise RuntimeError("gap_truth_capability_missing")
+    snapshots = _retry_call(
+        lambda: account.snapshot_many(symbols=("BTC", "ETH"), spot_token="UBTC"),
+        attempts=3,
+        backoff_seconds=0.5,
+    )
+    if not isinstance(snapshots, dict) or "BTC" not in snapshots or "ETH" not in snapshots:
+        raise RuntimeError("gap_truth_snapshot_incomplete")
+    orders = _retry_call(lambda: account.open_orders(), attempts=3, backoff_seconds=0.5)
+    return snapshots["BTC"], snapshots["ETH"], list(orders or [])
 
 
 def _build_runtime(cfg: dict[str, Any], client: Any | None, account: Any | None):
@@ -755,14 +775,77 @@ def run_once(
             or signals_to_process[0].bar_open_ms > state.last_bar_ms + base_ms
         )
     )
+    gap_auto_recovered = False
+    gap_auto_refusal = ""
     if gap_frozen:
-        warnings.append(
-            "gap_frozen:"
-            f"new_bars={len(signals_to_process)}:"
-            f"last_bar_ms={state.last_bar_ms}:"
-            f"latest_bar_ms={signals_to_process[-1].bar_open_ms}"
-        )
-        action_note = "gap_frozen"
+        auto_enabled, max_hold_bars = _gap_auto_recovery_settings(cfg)
+        if live and production_lock and auto_enabled:
+            assessment = assess_hold_history(
+                state,
+                signals_to_process,
+                params=params,
+                base_ms=base_ms,
+                max_bars=max_hold_bars,
+            )
+            gap_auto_refusal = assessment.reason if not assessment.eligible else ""
+            if assessment.eligible and assessment.latest is not None:
+                try:
+                    truth_btc, truth_eth, truth_orders = _gap_recovery_truth(account)
+                    invariant_errors = _position_invariant_errors(
+                        state.strategy.state,
+                        truth_btc,
+                        variant=variant,
+                    )
+                    if invariant_errors:
+                        gap_auto_refusal = "position_invariant_failed:" + ",".join(invariant_errors)
+                    else:
+                        gap_auto_refusal = operational_truth_error(
+                            state,
+                            btc=truth_btc,
+                            eth=truth_eth,
+                            open_orders=truth_orders,
+                        ) or ""
+                    if not gap_auto_refusal:
+                        old_last_bar_ms = state.last_bar_ms
+                        next_state = replace(
+                            state,
+                            strategy=assessment.strategy,
+                            last_bar_ms=assessment.latest.bar_open_ms,
+                            ema_i=assessment.latest.ema,
+                            c_i=assessment.latest.close,
+                            last_price=assessment.latest.last_price,
+                            updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        )
+                        backup = backup_state_file(store_path, label="pre_auto_gap")
+                        store.save(next_state)
+                        state = next_state
+                        snapshot = truth_btc
+                        warnings = _monitor_warnings(state, snapshot, variant=variant)
+                        reserve_warning = _usdc_reserve_warning(cfg)
+                        if reserve_warning is not None:
+                            warnings.append(reserve_warning)
+                        warnings.append(
+                            "gap_auto_recovered:"
+                            f"new_bars={assessment.skipped_bars}:"
+                            f"last_bar_ms={old_last_bar_ms}:"
+                            f"latest_bar_ms={assessment.latest.bar_open_ms}:"
+                            f"backup={backup.name}"
+                        )
+                        action_note = "gap_auto_recovered"
+                        gap_auto_recovered = True
+                except Exception as exc:  # noqa: BLE001 - any uncertainty keeps the GAP frozen
+                    gap_auto_refusal = f"auto_recovery_failed:{type(exc).__name__}:{exc}"
+        if not gap_auto_recovered:
+            warning = (
+                "gap_frozen:"
+                f"new_bars={len(signals_to_process)}:"
+                f"last_bar_ms={state.last_bar_ms}:"
+                f"latest_bar_ms={signals_to_process[-1].bar_open_ms}"
+            )
+            if gap_auto_refusal:
+                warning += f":auto_recovery_refused={gap_auto_refusal}"
+            warnings.append(warning)
+            action_note = "gap_frozen"
 
     # B-split: the persisted reduce-only stop has a positive size, live LONG is
     # zero, and the exchange confirms the stop reached a filled terminal state.

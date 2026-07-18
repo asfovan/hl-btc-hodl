@@ -51,8 +51,9 @@ BTC LONG=0、SHORT≈UBTC；ETH 必须 flat 且 ETH 挂单为 0；BTC 挂单必�
 ## GAP、网络和成交规则
 
 - K 线必须连续、新鲜、价格有效；1d open 必须对齐 UTC 00:00。
-- 新 closed bar 超过一根或与 `last_bar_ms` 断档时，整拍 `gap_frozen`：零订单、零 FSM 推进、零维护，禁止按当前价格回放历史信号。
-- 暂停后使用 `python -m scripts.resync_after_pause` 先 dry-run；只有真实仓位符合当前 variant 且所有跳过 bar 都是 HOLD，才允许加 `--apply --confirm-skip-history`。
+- 新 closed bar 超过一根或与 `last_bar_ms` 断档时，默认整拍 `gap_frozen`：零订单、零 FSM 推进、零维护，禁止按当前价格回放历史信号。
+- production lock 可启用 `execution.gap_auto_recovery` 的窄范围例外：只允许 2–8 根完整连续 15m bar，且 Unified 真仓、BTC/ETH 挂单、NAKED stop 全部符合生产定义并逐根判定全部为 HOLD 时，备份后仅推进游标；恢复当轮仍零订单、零维护，heartbeat 保持 `new_risk_allowed=false`，下一正常 tick 才恢复。
+- 自动检查出现历史 HEDGE/UNHEDGE、超过 8 根、历史覆盖不全、真仓/订单/ETH 异常或备份失败时必须继续冻结。此时使用 `python -m scripts.resync_after_pause` 先 dry-run；只有全部检查通过才允许加 `--apply --confirm-skip-history`。
 - REST/TLS 读取允许有界重试；重试耗尽必须非零退出/显式报错，不得用旧行情、旧余额或猜测值继续下单。
 - production lock 下，下单后必须重读交易所真仓并满足目标状态才可提交 FSM；部分成交只补真实缺口，最终不满足即失败。
 - HEDGE/split 的 `hedge_entry/hedge_low` 只认确认快照中的真实 SHORT 平均开仓价；UNHEDGE 的 `naked_entry` 只认平 SHORT 成交的加权均价。

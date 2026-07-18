@@ -158,6 +158,12 @@ NAKED_LONG
 `hedge_low` 只由 HEDGED 期间的已收盘 15m close 更新。`HEDGE` 与 `UNHEDGE` 必须依据当前交易所真仓
 执行和验收；历史断档信号不得按当前价格补演。
 
+短时 API/网络故障导致 2–8 根连续 closed bar 积压时，生产可执行 HOLD-only GAP 自愈。主引擎必须先证明
+历史覆盖完整、逐根决策全部为 HOLD，并核对 Unified 账户、BTC 真仓与挂单、NAKED stop、ETH flat/零挂单；
+通过后先备份 FSM，只更新游标、EMA/close、`hedge_low` 与展示价格。自愈当轮仍不下单、不维护订单，
+heartbeat 继续禁止新风险，下一次正常 15m tick 才恢复。存在历史切换信号、超过 8 根或任何真值异常时继续
+`GAP冻结`，不得自动补做交易。
+
 ### 2.2 split 执行语义
 
 `unhedge_2x split` 中的 **split 是执行方式，不是仓位减半或拆账户**：
@@ -228,7 +234,7 @@ funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标�
 - ETH sizing 使用 `1.0 × UBTC数量 × BTC市价` 的 USD 名义，再除以 ETH entry 价；
 - 主账户 BTC/ETH 一次逻辑 snapshot，禁止独立子账户、独立凭据和 isolated；
 - canonical `unhedge_2x` LONG 已占用的保证金会在下一次平多后释放给 BTC SHORT；ETH entry gate 不重复预留第二份 BTC 保证金；
-- 专用 main heartbeat 只由成功 live tick 续租，GAP 立即置 `new_risk_allowed=false` 且不刷新成功时间；
+- 专用 main heartbeat 只由成功 live tick 续租；GAP 与 HOLD-only 自愈当轮均置 `new_risk_allowed=false` 且不刷新成功时间，下一正常 tick 才恢复；
 - 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、真实 unified ratio 不高于
   `risk.max_overlay_entry_account_ratio=0.70` 且 USDC 储备通过时才允许 FLAT entry；
 - heartbeat/HEDGED/储备门失效时撤 FLAT entry；已有 ETH LONG 只维护 reduce-only TP/SL；

@@ -57,6 +57,20 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(risk.get("reconcile_overlay", False), bool):
         raise ValueError("risk.reconcile_overlay must be boolean")
 
+    gap_recovery = execution.get("gap_auto_recovery") or {}
+    if not isinstance(gap_recovery, dict):
+        raise ValueError("execution.gap_auto_recovery must be a mapping")
+    if not isinstance(gap_recovery.get("enabled", False), bool):
+        raise ValueError("execution.gap_auto_recovery.enabled must be boolean")
+    max_hold_bars = _number(
+        gap_recovery.get("max_hold_bars", 8),
+        "execution.gap_auto_recovery.max_hold_bars",
+        low=2.0,
+        high=96.0,
+    )
+    if not max_hold_bars.is_integer():
+        raise ValueError("execution.gap_auto_recovery.max_hold_bars must be an integer")
+
     for key, default in (("tp_pct", 4.0), ("sl_pct", 3.0), ("naked_stop_pct", 5.0)):
         value = _number(strategy.get(key, default), f"strategy.{key}", low=0.0, high=100.0)
         if value <= 0:
@@ -125,6 +139,8 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
     if "production_lock" in execution and not isinstance(execution.get("production_lock"), bool):
         raise ValueError("execution.production_lock must be boolean")
     if target == "mainnet" and execution.get("production_lock", False):
+        if gap_recovery.get("enabled", False) and int(max_hold_bars) > 8:
+            raise ValueError("execution.gap_auto_recovery.max_hold_bars is production-limited to 8")
         locked = {
             "strategy.variant": (variant, "unhedge_2x"),
             "strategy.base": (str(strategy.get("base") or ""), "15m"),
