@@ -1,6 +1,6 @@
 execution:
   # Requires CLI --execute as a second live gate.
-  execution_target: mainnet
+  execution_target: none
   # committed production profile hard-lock；测试/研究配置可省略。
   production_lock: true
   env_path: configs/.env.mainnet
@@ -23,7 +23,7 @@ execution:
 
 strategy:
   # 生产定档 = unhedge_2x split：NAKED_LONG 持 UBTC + 等额 BTC LONG，HEDGED 持 UBTC + 等额 BTC SHORT。
-  variant: unhedge_2x
+  variant: base
   symbol: BTC
   base: 15m
   ema_timeframe: 1d
