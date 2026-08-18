@@ -1,458 +1,448 @@
-# HL BTC-HODL 策略规范 v2（unhedge_2x split，ETH Overlay off）
+# HL BTC-HODL 策略规范
 
-> 状态：**BTC 主状态机为 unhedge_2x split；ETH Overlay 全面关闭**。
-> 当前生产为 `unhedge_2x split`：`strategy.overlay.enable=false`，ETH watcher paused，split watcher 启用。
->
-> 计价口径：**BTC 本位优先**；USD NAV、回撤、借款与账户级强平风险是生存约束。
-> 策略信号中的 `1d` 固定按 **UTC 00:00** 切日；Dashboard、Telegram 与人工阅读使用
-> **HKT/UTC+8** 显示。显示时区不得反向改变信号日界。
->
-> 本文是 `hl-btc-hodl` 仓唯一权威策略文档。第 3 章及以后必须在
-> `/home/asfos/projects/binance-backtest` 产生对应回测证据后逐步补充；顶部赢家表只汇总已有可复现证据，
-> 并严格区分“生产基线”“灰度赢家”和“长期生产赢家”。ETH Overlay 的工程提案见
-> [`2026-07-16_1640_eth_overlay_pm_dev_plan.md`](2026-07-16_1640_eth_overlay_pm_dev_plan.md)，
-> 该提案不覆盖本文与 `AGENTS.md` 的现行生产基线。
+> 最后复核：2026-08-18（新市场状态台账复跑 + 独立代码审计）
+> 本仓唯一权威策略文档。只描述**当前生产跑的是什么**，以及支撑它的证据与边界。
+> 当前策略定档：**BTC `unhedge_2x split`，ETH Overlay 全面关闭**。
+> 当前执行闸：`execution.execution_target=none`（已暂停下单）。
+> 信号 `1d` 固定按 **UTC 00:00** 切日；Dashboard / Telegram / 人工阅读用 **HKT（UTC+8）** 显示。
+> 显示时区不得反向改变信号日界。
 
-## 开篇：Hyperliquid BTC 抵押、LTV 与清算阈值（2026-07-17 核定）
+**不在本档的东西去哪找：**
 
-必须先区分当前生产的 Unified Account 与未来可能启用的 Portfolio Margin（PM）：
-
-- **当前生产仍是 `unified`，不是 PM**。bot 实际持有的是 `UBTC/USDC` 现货；永续 cross 保证金来自
-  共享 USDC。当前模式下 UBTC 不直接作为 BTC/ETH 永续的抵押品，因此就“UBTC 直接抵押永续”而言，
-  当前有效抵押率为 **0%**。不得因账户里有 UBTC 就减少 `usdc_reserve_ratio` 或扩大永续仓位。
-- **只有迁移 PM 且该 BTC spot 被实时账户元数据确认属于 eligible BTC collateral 后**，才可使用 HL
-  官方 BTC 借贷参数。官方文档使用名称 `BTC`；不能仅凭 `HBTC`/`UBTC` 的展示名称推定已经具备 PM
-  抵押资格。
-- **PM 的 BTC 最大借款 LTV 为 50%**：`LTV=0.5`，即 `$100` 合格 BTC 抵押品最多支持约 `$50`
-  自动借款。LTV 是开单/借款上限，不是抵押品按 50% 永久计价，也不是清算触发点。
-- **BTC 清算阈值为 75%**：HL 明确定义
-  `liquidation_threshold = 0.5 + 0.5×LTV`，故 BTC 为 `0.5+0.5×0.5=0.75`。
-  75% 不是“可借 75%”；它是在 50% 初始借款上限与清算之间留下的缓冲。简化示例中，`$100` BTC
-  借 `$50` 后，若债务不变而 BTC 跌到约 `$66.67`，则 `50/66.67≈75%`。
-- **实际 PM 清算仍是全账户公式**：账户在 `portfolio_margin_ratio>0.95` 时进入可清算状态，计算同时包含
-  cross perp 维持保证金、各资产借款本金与利息、其他仓位 PnL、borrow/supply cap、oracle price 和
-  `min_borrow_offset=20 USDC`。因此 75% 只能称为 BTC 的 liquidation threshold，不能单独当作账户强平线。
-- **不能把 HL 75% 与 OKX 98% 直接等同**：OKX 98% 是抵押价值 `discountRate`；HL 50% 是借款 LTV，
-  75% 是清算阈值，字段和用途不同。若仅作压力测试，可把 75% 理解为 BTC 对清算价值的保守折算代理，
-  但实盘必须以 HL 的完整 portfolio margin snapshot 为准。
-
-官方依据：<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/portfolio-margin>。
-在 PM 资格、账户模式、BTC eligibility 和真实 snapshot 全部验收前，本仓继续执行当前 unified/USDC
-保证金纪律，不得提前把 UBTC 当作 75% 抵押品。
+| 想找 | 去哪 |
+| --- | --- |
+| 强制规则、P0 生产基线、运维锚点、交付检查 | `../AGENTS.md` |
+| 市场状态窗口台账、新四周期窗、2022 压力窗的定义 | `/home/asfos/projects/binance-backtest/rules/backtest-logic.md` §4.3 / §4.3.1 |
+| 回测脚本与完整结果表 | `/home/asfos/projects/binance-backtest/scripts/`、本仓 `backtest-result/` |
+| ETH Overlay 的历史工程方案（已非生产） | [`2026-07-16_1640_eth_overlay_pm_dev_plan.md`](2026-07-16_1640_eth_overlay_pm_dev_plan.md) |
+| 兄弟仓（OKX）同族策略 | `/home/asfos/projects/btc-hodl/docs/btc_hodl_hedge_strategy.md` |
 
 ---
 
-## 0. 一句话定义（北极星）
+## 速查：当前生产是什么
 
-**默认持有 UBTC 现货 + 等额 BTC 永续 LONG；BTC 下跌信号触发时，先平 LONG 再用 BTC 永续 SHORT 对冲现货，
-平 LONG 或 SHORT 后的可用正 USDC 在保留保证金后继续买回 UBTC，现货不因正常状态切换卖出。目标是在账户长期存活的前提下，最大化
-剔除外部现金流后的期末真净 BTC。**
+**默认持 UBTC 现货 + 等额 BTC 永续 LONG；下跌信号触发时先平 LONG、再用等额 BTC 永续 SHORT 对冲现货。
+平 LONG 或平 SHORT 后，按交易所真实可用 USDC 在保留保证金后买回 UBTC。现货永不因状态切换卖出。
+目标：在账户长期存活的前提下，最大化剔除外部现金流后的期末真净 BTC。**
 
-`hl-btc-hodl` 的 BTC 生产逻辑使用 `unhedge_2x split`：`NAKED_LONG` 为 UBTC + BTC LONG，
-`HEDGED` 为 UBTC + BTC SHORT。ETH Overlay 代码只保留作历史研究与只读审计，当前生产不运行该进攻腿。
+四道硬闸（任何一道不满足都不许下单）：
 
-策略接受较深的 USD 本位浮亏，并以“账户总体不会爆仓、深熊由人工识别和去风险”为重要运行假设。
-这是一项明确的尾部风险选择，不代表交易所强平风险消失，也不允许在数据、真仓或订单状态不可信时继续加仓。
+| 闸 | 位置 | 当前值 |
+| --- | --- | --- |
+| 配置执行目标 | `configs/config.yaml` `execution.execution_target` | `none`（暂停） |
+| CLI 第二闸 | `--execute` | 主引擎与 split watcher 都必须显式传 |
+| production lock | `execution.production_lock` | `true`，锁死 variant/参数/overlay |
+| 数据与真仓 | K 线连续新鲜、真仓与 FSM 双核对 | 不满足即 `gap_frozen` / fail-closed |
 
-### 0.1 赢家总表（2026-07-17）
+三条硬禁止：
 
-> 口径：BTC 主引擎固定为 `base=15m / UTC 1d EMA21 / TP4% / SL3% / naked_stop5%`。前四行沿用
-> 2026-07-16 历史收益回测的四窗结果；当前生产行采用 §3.4 的正式五窗生产同构生存复核，2022 只作
-> 附加压力。主指标均扣除手续费、滑点、funding 与其他腿盈亏，不能把两种窗口计数混写。
+1. **不得在本仓把研究结论直接改成生产配置**。参数或策略族变更必须先在 `binance-backtest` 过回测。
+2. **不得重启 ETH Overlay watcher**。`strategy.overlay.enable=false` 是 production lock 锁定项。
+3. **不得用 PM 的回测结果去恢复 Unified 下的执行**。见 §3、§6。
 
-> **指标勿跨仓混用：**`btc-hodl` 赢家表中的 `NOBEAR 5.19x BTC / EX_W6 11.88x BTC / 78.9x U`
-> 属于 `unhedge_2x + BTC inverse Overlay`；本表属于 **HL 的 BTC 主策略 + ETH linear Overlay**。
+出事看哪一节：
 
-| 方案 | 结果摘要 | 关键风险 | 定位 |
-| --- | --- | --- | --- |
-| BTC `base` | NOBEAR `1.53x BTC / 2.84x U`；EX_W6 `1.39x BTC / 9.23x U`；全窗 U-MDD `−34.4%` | W6_ONLY `1.43x BTC / 0.80x U` | BTC 基线 |
-| `base + ETH 0.10x/SL5` | NOBEAR `1.56x BTC / 2.90x U`；EX_W6 `1.42x BTC / 9.46x U`；全窗 U-MDD `−33.9%` | W6_ONLY vs base `−0.9%`；最坏 PM ratio `60.04%` | 历史生产对照 |
-| `unhedge_2x split` | 生产同构正式五窗：Unified `0/5`、未来 PM `5/5` | 当前仍是 Unified；2022 附加压力 PM ratio `95.38%` 清算 | **当前生产（ETH off）** |
-| `unhedge_2x split + ETH 0.10x/SL5` | NOBEAR `4.53x BTC / 8.43x U`；EX_W6 `10.10x BTC / 67.08x U`；全窗 U-MDD `−63.0%` | W6_ONLY `0.95x BTC / 0.53x U`；最坏 PM ratio `100.70%`；2022 资不抵债 | 历史灰度回测候选 |
-| `unhedge_2x split + ETH 1.0x/SL5` | 恢复兄弟仓与本仓初版 Overlay 的 `1.0 × SPOT BTC市值` sizing | 2026-07-17 生产同构复核：正式五窗 Unified `0/5`、PM `5/5`；2022 附加压力 PM ratio `96.97%` 清算；125 格 Unified `0`、PM `114`、联合 `0` | **历史生产，已关闭** |
-
-当前生产以 `AGENTS.md` P0 为准。§3.2 的保证金与 2022 深熊结果是已知尾部风险，不因上线而失效。
+| 症状 | 看 |
+| --- | --- |
+| 不知道现在该是什么仓位 | §2.2 状态转换 |
+| stop 打掉了但没补空 | §2.3 split 语义（C-01 已修） |
+| LONG 没有保护单 | §2.4 保护单不变量（C-03 已修） |
+| 报告写「需注资/下单失败」但又有收益 | §6.3 —— 这是两个账户模型，不是一个账户 |
+| 收益和兄弟仓 btc-hodl 差很多 | §6.3 —— 抵押品规则不同，先比规则再比收益 |
+| K 线断档 | §5.2 GAP 冻结 |
 
 ---
 
-## 1. 目标函数：BTC 本位优先，账户生存为硬约束
+## 1. 目标函数
 
-### 1.1 指标优先级
+### 1.1 主指标与次指标
 
-1. **主指标：期末真净 BTC。**评价的是账户净权益在扣除负债、资金费、手续费、滑点和其他资产盈亏后，
-   按期末 BTC 价格折算出的 BTC 数量，不是只看 UBTC 现货余额。
-2. **基准：同额本金裸持 BTC。**策略必须与相同起点、相同外部现金流的裸持结果比较。
-3. **次指标：USD NAV 与 U-MDD。**它们不凌驾于 BTC 本位目标，但用于披露持仓路径、深熊损失和人工
-   介入难度。
-4. **成本指标：**BTC/ETH funding、交易费、滑点、USDC borrow 与利息必须进入净结果，不能只报告毛收益。
-5. **生存指标：**统一账户与未来 PM 账户必须分别报告维护保证金、抵押折扣、最坏保证金率、跳空缓冲和
-   是否发生账户级清算。
+1. **主指标：期末真净 BTC。** 账户净权益扣除负债、资金费、手续费、滑点后，按期末 BTC 价折算的 BTC 数量。
+   **不是** UBTC 现货余额——「UBTC 数量没少」不等于没回撤。
+2. **基准：同额本金裸持 BTC。** 必须与相同起点、相同外部现金流的裸持比较。
+3. **次指标：USD NAV 与 U-MDD。** 不凌驾于 BTC 本位目标，但用于披露持仓路径与人工介入难度。
+4. **成本指标：** funding、手续费、滑点、USDC 借款与利息必须进净结果。
+5. **生存指标：** Unified 与未来 PM 必须**分别**报告维持保证金、抵押折扣、最坏保证金率与是否账户级清算。
 
-“UBTC 数量没有减少”不等于策略没有回撤。负 USDC、永续浮亏、funding 与 ETH/BTC 相对表现都会使
-**真净 BTC**下降；因此不得用现货币数替代账户净值。
+外部现金流（充值、提现、手动买卖、账户间划转）不得算作策略收益。补 USDC 只增加安全缓冲，
+不自动证明策略盈利；迁移 PM 只改变抵押与清算模型，不改变收益归因。
 
-### 1.2 外部现金流口径
-
-实盘充值、提现、手动买卖和账户间划转不得被算成策略收益。回测与 Dashboard 至少应同时保留：
-
-- 原始账户净值；
-- 外部现金流台账；
-- 剔除现金流后的 BTC 本位收益；
-- 可跨不同本金比较的时间加权收益率（TWR）或等价规范化指标。
-
-补充 USDC 只会增加安全缓冲，不会自动证明策略盈利；迁移 PM 也只是改变抵押与清算模型，不改变收益归因。
-
-### 1.3 风险哲学与不可混淆的边界
+### 1.2 风险哲学
 
 - 现货底仓不因正常状态切换或普通浮亏自动卖出。
-- 当前 `unhedge_2x split` 用 BTC SHORT 做阶段性保护；它不是永久空仓，也不是现货止损。
-- 对高波动增强腿的基本假设是“整个共享保证金账户能够承受波动”，而不是给单腿配置 isolated 小金库。
-- ETH Overlay 当前关闭；历史代码采用同一主账户 unified/cross，未来若重启或迁移 PM 必须重新验收。
-- 普通风险阈值原则上只冻结**新增风险**并告警，不因短时浮亏自动砍掉已有长期仓位。
-- 人工避深熊是策略运行域假设，必须在回测中测试人工响应延迟；它不能被写成无延迟、无成本的理想信号。
-- 数据断档、网络超时、余额未知、真仓冲突或订单终态未知属于执行安全问题，必须 fail-closed；“跌了死扛”
-  不能被解释为允许盲目下单、重复下单或错误加仓。
+- `unhedge_2x split` 的 SHORT 是**阶段性保护**，不是永久空仓，也不是现货止损。
+- `naked_stop` 是「从裸多切到对冲态」的保护入场信号；HEDGED 态的 `SL` 是「从阶段低点反弹后摘掉空头」
+  的反转确认。**两者都不是卖现货**。
+- 普通风险阈值只冻结**新增风险**并告警，不因短时浮亏自动砍掉已有长期仓位。
+- 「跌了死扛」是**持仓哲学**，不是执行哲学。数据断档、网络超时、余额未知、真仓冲突、订单终态未知
+  一律 fail-closed，绝不允许盲目下单、重复下单或错误加仓。
+- 人工避深熊是运行域假设，必须在回测里计入人工响应延迟与成本，不能写成无延迟、无成本的理想信号。
 
-`naked_stop` 是从裸多切换到对冲态的保护入场信号；HEDGED 态的 `SL` 是从阶段低点反弹后摘掉空头的
-反转确认。二者都不是卖出现货的传统止损。ETH Overlay 是否保留独立策略 SL，则必须由组合回测裁决。
+### 1.3 回测冷启动口径
+
+每个窗口独立冷启动：**1 BTC 现货 + `0.25 ×` 起始 BTC 价格的 USDC**，初始净值 = `1.25` BTC。
+
+`0.25` 与 `usdc_reserve_ratio=0.20` 不矛盾，它们是两个分母：
+
+```
+现金 = P × 0.20/(1-0.20) = 0.25P        现金/现货 = 0.25
+NAV  = 1.00P + 0.25P = 1.25P            现金/NAV  = 0.20 ✓
+```
+
+「净币收益」= `期末净BTC / 1.25 - 1`。回测 bar0 直接授予 1 BTC 的 perp LONG **且未经保证金检查**，
+起点的 2x 敞口是白送的——跨口径比较时必须记住这一层。
 
 ---
 
-## 2. 状态机
+## 2. BTC 主状态机
 
-### 2.1 BTC unhedge_2x split 主状态机（当前生产）
+### 2.1 锁定参数
 
-锁定输入口径：
-
-| 参数 | 当前值 | 语义 |
+| 参数 | 锁定值 | 语义 |
 | --- | ---: | --- |
-| base bar | `15m` closed candle | 信号判断只使用已收盘 K 线 |
+| base bar | `15m` closed | 信号只用已收盘 K 线 |
 | EMA | `UTC 1d EMA21` | UTC 00:00 切日，向 15m 对齐 |
 | HEDGED TP | `4%` | 自 `hedge_entry` 下跌 4% 摘对冲 |
 | HEDGED SL | `3%` | 自对冲期最低 15m 收盘反弹 3% 摘对冲 |
 | NAKED stop | `5%` | 自 `naked_entry` 下跌 5% 进入对冲 |
-| intrabar split | `true` | reduce-only stop 平 LONG 后由 split watcher 确认 filled 再补 SHORT |
+| intrabar split | `true` | reduce-only stop 平 LONG，watcher 确认 filled 后补 SHORT |
+| leverage | `10x` cross | `usdc_reserve_ratio` 低于 `1/(1+10)` 会告警 |
 
-状态转换：
+这些值由 `bot/config.py` 的 production lock 在 `execution_target=mainnet` 时硬断言。
+
+### 2.2 状态转换
 
 ```text
-NAKED_LONG
-  仓位：UBTC spot + BTC LONG≈spot
+NAKED_LONG                      仓位：UBTC spot + BTC LONG ≈ spot
   │
-  ├─ A：上一根 15m close ≥ 当时 EMA21，当前 close < 当前 EMA21
-  └─ B：当前 close ≤ naked_entry × 0.95
-         ↓ HEDGE
-         平 BTC LONG；按真实 free USDC 买 UBTC；开 BTC SHORT ≈ 当前 UBTC
+  ├─ A 下穿：上一根 15m close ≥ 当时 EMA21，且当前 close < 当前 EMA21
+  └─ B 保护：当前 close ≤ naked_entry × 0.95
+        ↓ HEDGE
+        ① 平 BTC LONG  ② 按真实可用 USDC 买 UBTC  ③ 开 BTC SHORT ≈ 买回后的 UBTC
 
-HEDGED
-  仓位：UBTC spot + BTC SHORT≈spot
+HEDGED                          仓位：UBTC spot + BTC SHORT ≈ spot
   │
   ├─ TP：当前 close ≤ hedge_entry × 0.96
   └─ SL：当前 close ≥ hedge_low × 1.03
-         ↓ UNHEDGE
-         平 BTC SHORT；按真实 free USDC 买 UBTC；开 BTC LONG ≈ 当前 UBTC
+        ↓ UNHEDGE
+        ① 平 BTC SHORT  ② 按真实可用 USDC 买 UBTC  ③ 开 BTC LONG ≈ 买回后的 UBTC
 
 NAKED_LONG
 ```
 
-`hedge_low` 只由 HEDGED 期间的已收盘 15m close 更新。`HEDGE` 与 `UNHEDGE` 必须依据当前交易所真仓
-执行和验收；历史断档信号不得按当前价格补演。
+`hedge_low` 只由 HEDGED 期间**已收盘**的 15m close 更新。HEDGE / UNHEDGE 必须依据当前交易所真仓
+执行与验收；历史断档信号不得按当前价格补演。
 
-短时 API/网络故障导致 2–8 根连续 closed bar 积压时，生产可执行 HOLD-only GAP 自愈。主引擎必须先证明
-历史覆盖完整、逐根决策全部为 HOLD，并核对 Unified 账户、BTC 真仓与挂单、NAKED stop、ETH flat/零挂单；
-通过后先备份 FSM，只更新游标、EMA/close、`hedge_low` 与展示价格。自愈当轮仍不下单、不维护订单，
-heartbeat 继续禁止新风险，下一次正常 15m tick 才恢复。存在历史切换信号、超过 8 根或任何真值异常时继续
-`GAP冻结`，不得自动补做交易。
+买回步骤的下单量由 `_reserved_spot_buy_qty` 决定：
+`可买 = 真实可用 USDC × 0.999 − usdc_reserve_ratio × NAV`，留出下一次开对冲腿的保证金垫。
 
-### 2.2 split 执行语义
+### 2.3 split 的真实语义
 
-`unhedge_2x split` 中的 **split 是执行方式，不是仓位减半或拆账户**：
+**split 是执行方式，不是仓位减半，也不是拆账户：**
 
 ```text
 NAKED_LONG：UBTC spot 1x + BTC perp LONG 1x
 盘中触发 naked_stop 5%
   ① reduce-only 条件单先平 BTC LONG
-  ② watcher 确认真仓 LONG=0
-  ③ 再开 BTC SHORT≈UBTC，进入 HEDGED
+  ② split watcher 确认真仓 LONG = 0 且 stop 终态确认 filled
+  ③ 再开 BTC SHORT ≈ UBTC，进入 HEDGED
 ```
 
-之所以强调 split，是因为交易所无法保证“平多 + 开空”同一时刻、同一价格原子成交。回测使用上述可实盘执行的
-两步语义；`B-atomic` 只是理想撮合上界。先确认 LONG 归零再补 SHORT，可避免“残余多仓 + 全额空仓”错配。
+之所以必须 split：交易所无法保证「平多 + 开空」同一时刻同一价格原子成交。先确认 LONG 归零再补 SHORT，
+可避免「残余多仓 + 全额空仓」的错配。回测使用同样可实盘执行的两步语义（盘中 stop 平多、下一根 15m
+开盘补空），`B-atomic` 只是理想撮合上界，不是生产口径。
 
-### 2.3 ETH Overlay 状态机（历史实现，当前生产关闭）
+**未知 stop 终态不是 filled。** 不得因订单消失或价格位置推断已触发并制造新空仓。
 
-生产配置固定为 `strategy.overlay.enable=false`，no_agent ETH watcher 保持 paused。以下状态机仅用于解释
-历史回测、灰度记录和保留代码；当前生产不得创建或维护任何 ETH Overlay 订单/仓位。日报仍只读核对
-ETH perp 为 flat、ETH 挂单为 0。
+> 第 ② 步之后必须按真实可用 USDC 买回 UBTC，再按买回后的数量开 SHORT。
+> 该步骤原先缺失（§7 C-01），已修复，现与回测口径一致。
 
-```text
-FLAT
-  维护 ETH 高水位 anchor
-  │
-  └─ ETH 跌至 anchor × (1 - drop_trigger)
-         ↓ ENTRY（仅在主引擎 heartbeat、行情、真仓和保证金 gate 全部通过时）
+### 2.4 LONG 保护单不变量
 
-LONG
-  ETH perp LONG
-  ├─ 按 TP ladder 分批退出
-  ├─ 策略 SL 退出（候选 A）
-  └─ 无 SL、继续持有（候选 B）
-         ↓ 仓位归零并重置 anchor
+`NAKED_LONG` 且真实 LONG > 0 时，交易所上必须**恰好存在一张** reduce-only LONG 止损单，
+且 `qty ≈ 真实 LONG`、`trigger ≈ naked_entry × 0.95`。
 
-FLAT
-```
+- 少于一张：盘中 5% 保护缺失，且 split watcher 会因 `no_long_stop_anchor` 跳过，无法接管。
+- 多于一张：多余的是孤儿单，须撤销（两张都是 reduce-only，不会造成裸空，但属异常）。
+- 离开 `NAKED_LONG` 时必须撤掉残留的 resting stop，否则遗留在盘口。
 
-状态机参数为 `drop_trigger=10%`、`mult=1.0`、`SL=5%`、TP=`1R/1.5R/2R`、
-拆分=`50%/25%/25%`，且**只允许 BTC `NAKED_LONG` 时新开 ETH**。`mult=1.0` 表示 ETH
-开仓 USD 名义等于真实 SPOT BTC 市值；ETH 数量仍须用该名义除以 ETH 入场价，不能把 BTC 数量直接当成 ETH 数量。
-此前 `mult=0.10` 是 ETH 小资金灰度降档，不是原 Overlay 的等价迁移；`1.0x` 曾于 2026-07-17 恢复，
-随后根据生产同构复核关闭，不再是生产参数。
-
-生命周期边界：
-
-- 当前使用 unified account；关闭 ETH Overlay 不等于已经迁移 PM。
-- `enable=false` 时 watcher 必须在构建交易 runtime 前直接跳过，不能创建 entry、TP、SL 或修改 ETH 状态。
-- 生产 ETH perp 必须为 flat 且 ETH 挂单为 0；任何非零 ETH 仓位/订单均作为异常人工处置。
-- 未来若重新启用，必须重新回测、用户确认、修改 production lock，并重新验收同账户与保证金边界。
-
-### 2.4 组合状态语义
-
-| BTC FSM | ETH FSM | 组合方向 | 当前合法性 |
-| --- | --- | --- | --- |
-| `NAKED_LONG` | `FLAT` | UBTC + 等额 BTC LONG，约 2x BTC 多头 | **当前生产合法** |
-| `HEDGED` | `FLAT` | BTC 方向近似中性 | **当前生产合法** |
-| `NAKED_LONG` | `LONG` | 约 2x BTC 多头 + ETH 多头 beta | **当前生产非法，按异常处置** |
-| `HEDGED` | `LONG` | BTC 方向近似对冲，但仍有 ETH 多头 beta | **当前生产非法，按异常处置** |
-
-`HEDGED + ETH LONG` 不是全组合 delta-neutral。后续组合回测必须使用 BTC 与 ETH 的真实相关性、beta、
-funding、跳空和共同深熊路径，不得把 BTC 的对冲状态错误标记为整个账户已对冲。
-
-### 2.5 已开发边界与仍待实盘裁决的问题
-
-同账户 ETH cross 执行代码仍保留，但生产入口已关闭。历史实现边界包括：
-
-- ETH sizing 使用 `1.0 × UBTC数量 × BTC市价` 的 USD 名义，再除以 ETH entry 价；
-- 主账户 BTC/ETH 一次逻辑 snapshot，禁止独立子账户、独立凭据和 isolated；
-- canonical `unhedge_2x` LONG 已占用的保证金会在下一次平多后释放给 BTC SHORT；ETH entry gate 不重复预留第二份 BTC 保证金；
-- 专用 main heartbeat 只由成功 live tick 续租；GAP 与 HOLD-only 自愈当轮均置 `new_risk_allowed=false` 且不刷新成功时间，下一正常 tick 才恢复；
-- 只有 heartbeat 新鲜、BTC=`NAKED_LONG`、真实 unified ratio 不高于
-  `risk.max_overlay_entry_account_ratio=0.70` 且 USDC 储备通过时才允许 FLAT entry；
-- heartbeat/HEDGED/储备门失效时撤 FLAT entry；已有 ETH LONG 只维护 reduce-only TP/SL；
-- ETH watcher 与 BTC 主引擎共用账户变更锁；未知/人工 ETH 订单和 ETH SHORT 均 fail-closed；
-- 每个 entry/TP/SL 的交易所 OID 持久化归属，累计损益只使用真实 fill 的 `closedPnl - fee`；
-  仓位变化缺少 bot-owned fill、成交字段非法或 fee token 不是 USDC 时保持等待，不按当前价格猜测归因；
-- production lock 现在锁定 `strategy.overlay.enable=false`；历史参数不再构成生产仓位定义。
-
-未来若重启 Overlay 仍需重新裁决：
-
-- unified 实盘 snapshot 与 PM 官方公式代理的差异，以及实际可用 USDC 对首笔名义的限制；
-- 历史 utilization 不可得时，稳定币 borrow 利率高于最低 5% APY 的敏感性；
-- supply/borrow cap fallback、交易所真实强平顺序与实时 portfolio margin ratio；
-- 人工深熊信号如何下达、异常 ETH LONG 的明确人工处置与恢复条件；
-- `unhedge_2x + ETH` 的收益与风险证据保留，但生产已按 §3.4/§3.5 关闭 ETH Overlay。
+> 挂单后必须回读交易所真值确认唯一性、数量与触发价；确认失败即持久化 error、非零退出、不续
+> heartbeat。原先只信下单回包的 `orderId`（§7 C-03），已修复。
 
 ---
 
-## 3. ETH Overlay 回测结果
+## 3. Hyperliquid 账户模型（这一章决定了收益上限）
 
-证据：
+必须先分清**当前生产的 Unified** 与**未来可能启用的 Portfolio Margin（PM）**。这不是术语细节——
+§6 的全部裁决都由它决定。
 
-- base+ETH：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-16_hl-btc-hodl_eth-overlay_aligned-sweep.md`
-- unhedge_2x+ETH：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-16_hl-btc-hodl_unhedge2x-eth-key.md`
-- 生产同构 Unified/PM sweep：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-17_hl-btc-hodl_eth-overlay-production-sweep.md`
+### 3.1 当前 Unified
 
-BTC/ETH 各使用 UTC `2021-10-01→2026-07-06` 的连续 5m K 线与 funding；主窗口为
-`NOBEAR / EX_W6 / FULL_W6 / W6_ONLY`，另测 2022 深熊。所有结果均含手续费、滑点和 funding。
+- 生产账户模式是 `unified`，**不是 PM**。bot 持有的是 `UBTC/USDC` 现货；永续 cross 保证金来自共享 USDC。
+- **UBTC 不作为 BTC/ETH 永续的抵押品，当前有效抵押率为 `0%`。**
+  不得因为账户里有 UBTC 就调低 `usdc_reserve_ratio` 或扩大永续仓位。
+- 开对冲腿的保证金**只能**由 USDC 现金 + 未实现盈亏承担。
+- 后果见 §6.3：这是当前策略在 Unified 下的收益天花板，也是新四周期窗 `0/4` 的直接原因。
 
-| 名称 | UTC 窗口（左闭右开） | HKT/UTC+8 | 含义 |
+### 3.2 未来 Portfolio Margin
+
+只有迁移 PM **且**实时账户元数据确认该 BTC spot 属于 eligible BTC collateral 后，才可使用 HL 官方
+BTC 借贷参数。官方文档用名称 `BTC`；**不能仅凭 `HBTC`/`UBTC` 的展示名推定已具备 PM 抵押资格。**
+
+- **BTC 最大借款 LTV = 50%**：`$100` 合格 BTC 抵押品最多支持约 `$50` 自动借款。
+  LTV 是开单/借款上限，**不是**抵押品按 50% 永久计价，也**不是**清算触发点。
+- **BTC 清算阈值 = 75%**：HL 定义 `liquidation_threshold = 0.5 + 0.5×LTV = 0.75`。
+  75% 不是「可借 75%」，而是 50% 初始借款上限与清算之间的缓冲。
+- **真实 PM 清算是全账户公式**：`portfolio_margin_ratio > 0.95` 才进入可清算状态，计算同时含 cross perp
+  维持保证金、各资产借款本息、其他仓位 PnL、borrow/supply cap、oracle price 与 `min_borrow_offset=20 USDC`。
+  因此 75% 只能称为 BTC 的 liquidation threshold，**不能单独当作账户强平线**。
+- **不能把 HL 75% 与 OKX 98% 直接等同**：OKX 98% 是抵押价值 `discountRate`；HL 50% 是借款 LTV、
+  75% 是清算阈值，字段与用途都不同。
+
+官方依据：<https://hyperliquid.gitbook.io/hyperliquid-docs/trading/portfolio-margin>
+
+在 PM 资格、账户模式、BTC eligibility 与真实 snapshot 全部验收前，本仓继续执行当前 Unified/USDC
+保证金纪律，**不得提前把 UBTC 当作抵押品**。
+
+---
+
+## 4. ETH Overlay：生产关闭
+
+`strategy.overlay.enable=false` 是 production lock 锁定项；no_agent ETH watcher 保持 **paused**。
+
+- 保留 ETH 代码、状态文件与历史参数**仅供研究与只读审计**，不得在生产启动 watcher、
+  创建 entry/TP/SL 或维护仓位。
+- 生产真仓要求 **ETH perp flat、ETH bot-owned 挂单为 0**。日报继续只读核对 `overlay(off)`。
+- 任何 ETH 仓位或订单都视为异常：先停止新增风险并人工处置，
+  **不得靠恢复 Overlay watcher 把它解释成合法生产状态**。
+- 即使 watcher 被误启动，`enable=false` 也必须在构建交易 runtime 前直接跳过。
+- 重新启用必须：重新回测 → 获得用户确认 → 修改 production lock。只恢复 cron 不算。
+
+组合状态合法性：
+
+| BTC FSM | ETH FSM | 组合方向 | 当前合法性 |
 | --- | --- | --- | --- |
-| `NOBEAR` | `2024-03-01 00:00 → 2025-10-01 00:00` | `2024-03-01 08:00 → 2025-10-01 08:00` | 2024 起的无深熊主窗 |
-| `EX_W6` | `2023-01-09 00:00 → 2025-10-01 00:00` | `2023-01-09 08:00 → 2025-10-01 08:00` | **排除 W6** 的长无熊窗，补入 2023 恢复/牛市 |
-| `FULL_W6` | `2023-01-09 00:00 → 2026-06-08 00:00` | `2023-01-09 08:00 → 2026-06-08 08:00` | EX_W6 再加上完整 W6 深熊 |
-| `W6_ONLY` | `2025-10-01 00:00 → 2026-06-08 00:00` | `2025-10-01 08:00 → 2026-06-08 08:00` | 只测 W6，独立从 1 BTC 冷启动，不继承前期利润垫 |
+| `NAKED_LONG` | `FLAT` | UBTC + 等额 BTC LONG，约 2x BTC 多头 | **合法** |
+| `HEDGED` | `FLAT` | BTC 方向近似中性 | **合法** |
+| 任意 | `LONG` | 含 ETH 多头 beta | **非法，按异常处置** |
 
-`W6` 是历史分段中的“第 6 段深熊窗口”，不是 6 周。
+`HEDGED + ETH LONG` 不是全组合 delta-neutral——BTC 对冲态不等于整个账户已对冲。
 
-`PM ratio·low` 是**盘中最低价 PM 风险代理**：同一根 15m 同时取 BTC low 与 ETH low，按最低价重算
-永续盈亏、BTC 抵押折扣和维持保证金，再计算 `维持保证金需求 ÷ 可清算权益`。本报告中 `100%` 表示代理
-强平线，`95%` 为预警线；`low` 比只看收盘更保守。它不是 Hyperliquid 实时返回的官方 margin ratio，
-最终上线仍须用真实 unified/PM snapshot 对拍。
+---
 
-- 维持保证金需求：`20U offset + BTC perp名义×1.25% + ETH perp名义×2% + USDC负债本金`；
-- 可清算权益：`USDC + BTC/ETH永续在low价的PnL + UBTC市值×0.75`。
+## 5. 数据、时间与 GAP
 
-### 3.1 历史灰度证据：`base + ETH 0.10x/SL5`
+### 5.1 行情完整性
 
-| 窗口 | 策略 | 币本位 | U 本位 | U-MDD | ETH腿增量 | PM ratio·low |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| NOBEAR | base | 1.53x (+53%) | +184% | −30.4% | — | 21.63% |
-| | base+ETH | 1.56x (+56%) | +190% | −30.8% | **+1.8%** | 18.74% |
-| EX_W6 | base | 1.39x (+39%) | +823% | −34.4% | — | 69.11% |
-| | base+ETH | 1.42x (+42%) | +846% | −33.9% | **+2.4%** | 60.04% |
-| FULL_W6 | base | 1.95x (+95%) | +621% | −34.4% | — | 69.11% |
-| | base+ETH | 1.98x (+98%) | +631% | −33.9% | **+1.4%** | 60.04% |
-| W6_ONLY | base | 1.43x (+43%) | −20% | −32.2% | — | 14.96% |
-| | base+ETH | 1.42x (+42%) | −21% | −32.8% | **−0.9%** | 14.21% |
+K 线必须连续、新鲜、价格有效；`1d` open 必须对齐 UTC 00:00。任何「增量合并时间序列」的代码
+自带连续性校验，宁可全量重拉，不喂洞给指标层。
 
-关键结论：
+REST/TLS 读取允许有界重试；重试耗尽必须非零退出或显式报错，
+**不得用旧行情、旧余额或猜测值继续下单**。
 
-- 24 格 base+ETH 扫参赢家为 `drop10% / mult0.10 / SL5 / 仅 NAKED 入场`。
-- 2022 深熊为 `1.19x BTC / −56% U / U-MDD −63.8%`，相对 base `−5.4%`，PM ratio `25.56%`。
-- 无 SL 与 1.0x ETH 在 W6/2022 尾部明显恶化；该结论是关闭 1.0x 历史生产的风险依据之一。
+### 5.2 GAP 冻结
 
-### 3.2 历史组合证据：`unhedge_2x split + ETH 0.10x/SL5`
+新 closed bar 超过一根或与 `last_bar_ms` 断档时，默认整拍 `gap_frozen`：零订单、零 FSM 推进、零维护，
+禁止按当前价格回放历史信号。
 
-BTC 腿在 `unhedge_2x` 下固定采用盘中 naked stop + split 执行；ETH 仍只在 NAKED 新入场。
+production lock 下允许一个窄例外 `execution.gap_auto_recovery`：
 
-| 窗口 | 策略 | 币本位 | U 本位 | U-MDD | ETH腿增量 vs split | PM ratio·low |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| NOBEAR | split / ETH off | 4.47x (+347%) | +732% | −45.6% | — | 38.12% |
-| | split+ETH | 4.53x (+353%) | +743% | −46.3% | **+1.4%** | 44.87% |
-| EX_W6 | split / ETH off | 9.87x (+887%) | +6459% | −45.6% | — | 104.12% |
-| | split+ETH | 10.10x (+910%) | +6608% | −46.3% | **+2.3%** | **100.70%** |
-| FULL_W6 | split / ETH off | 9.39x (+839%) | +3365% | −63.0% | — | 104.12% |
-| | split+ETH | 9.57x (+857%) | +3429% | −63.0% | **+1.8%** | **100.70%** |
-| W6_ONLY | split / ETH off | 0.96x (−4%) | −47% | −60.5% | — | 56.56% |
-| | split+ETH | 0.95x (−5%) | −47% | −60.5% | **−0.4%** | 53.99% |
+- 只允许 **2–8 根**完整连续 15m bar；
+- Unified 真仓、BTC/ETH 挂单、NAKED stop 全部符合生产定义；
+- **逐根判定全部为 HOLD**；
+- 备份后**仅推进游标**。恢复当轮仍零订单、零维护，heartbeat 保持 `new_risk_allowed=false`，
+  下一正常 tick 才恢复。
 
-相对历史 `base+ETH`，该历史组合的真净 BTC 在 NOBEAR/EX_W6/FULL_W6 分别提高
-`+191%/+609%/+383%`，但 W6_ONLY 低 `−32.8%`。
+出现历史 HEDGE/UNHEDGE、超过 8 根、历史覆盖不全、真仓/订单/ETH 异常或备份失败时**必须继续冻结**。
+此时用 `python -m scripts.resync_after_pause` 先 dry-run；全部检查通过才允许
+`--apply --confirm-skip-history`。
 
-目标组合的统一账户资金压力（从 1 BTC 起）：
+---
 
-| 窗口 | 最坏 PM ratio·low | 最大所需外部 USDC | /初始 BTC 市值 |
-| --- | ---: | ---: | ---: |
-| NOBEAR | 44.87% | $100,874 | 164.6% |
-| EX_W6 | **100.70%** | $224,637 | 1309.1% |
-| FULL_W6 | **100.70%** | $348,350 | 2030.0% |
-| W6_ONLY | 53.99% | $34,742 | 30.4% |
+## 6. 当前生产配置的回测结果（2026-08-18，新市场状态台账）
 
-关键压力与裁决：
+> 本章只汇总裁决。完整表格、敏感性与自检见报告文件。
+> **窗口边界已换代，与旧台账下的历史数值不可逐数比较。**
 
-- `drop10%/mult0.10/SL5` 在 split 专属 24 格中排名第 7；主要扣分是 EX_W6/FULL 的 PM ratio
-  超过 95% 风险线，不是收益不足。
-- 2022 无人工避熊：split 单腿 `−0.36x BTC / U-MDD −111.2%`；split+ETH
-  `−0.44x BTC / U-MDD −113.3%`，两者均资不抵债。
-- ETH SL 滑点扩大至 1% 时，FULL_W6 降至 `9.28x BTC`、PM ratio `101.16%`；ETH beta=1.5 时，
-  W6_ONLY 为 `0.93x BTC / U-MDD −60.0%`。
-- 收益回测支持它作为“人工避深熊前提下的高收益组合”；同时必须持续监控 unified/PM ratio 与可用 USDC。
-- 生产已启用 split watcher 与盘中 naked_stop；任何 stop 终态、真仓或成交价不可信时都必须 fail-closed。
+- 报告：[`backtest-result/2026-08-18_hl_btc_hodl_regime_ledger_recheck.md`](backtest-result/2026-08-18_hl_btc_hodl_regime_ledger_recheck.md)
+- 脚本：`/home/asfos/projects/binance-backtest/scripts/hl_btc_hodl_regime_ledger_recheck.py`
+- 口径：`unhedge_2x split / 15m / UTC 1d EMA21 / TP4% / SL3% / naked stop5%`，ETH Overlay = off。
+  参数完全固定，**这不是一次重新选优**。
+- 公共完整 15m 终点 UTC `2026-08-18T06:30:00+00:00`，新鲜度 `13.3` 分钟；5m 历史自 `2021-10-01`。
+- EMA 不随窗口冷启动：日线 EMA21 由完整历史算出后再切窗，窗口起点没有 warmup 缺口。
 
-### 3.3 2026-07-17 历史生产倍数恢复（已撤销）
+### 6.1 裁决
 
-用户根据兄弟仓 `btc-hodl` §8 与本仓初版 Overlay 设计，确认 Overlay 的定义应为
-`1.0 × SPOT BTC市值`，而非此前小资金灰度的 `0.10x`。生产因此改为 ETH `mult=1.0`、cross `10x`；
-`drop=10% / SL5% / TP 1R·1.5R·2R / 仅 NAKED 新入场`不变。
+> **2026-08-18 窗口口径换代**：旧「正式五窗」(`NOBEAR`/`EX_W6`/`FULL_W6`/`W6_ONLY`/`LIVE_TAIL`)
+> **已废除**，不再是 gate、参数排名或「通过窗口数」的计数依据。改用与 §4.3 台账同源的
+> **新四周期窗**。旧五窗的历史报告保留为历史证据，不追溯改写。见
+> `/home/asfos/projects/binance-backtest/rules/backtest-logic.md` §4.3.1。
 
-这项定档恢复原 Overlay sizing 语义，但不抹除 §3.1/§3.2 已披露的 ETH 1.0x 尾部风险。
-生产同构复核完成后，本节定档被 §3.4/§3.5 的关闭裁决覆盖；当前不再允许任何 ETH 新 entry。
+| 账户模型 | 新四周期窗通过 | 说明 |
+| --- | ---: | --- |
+| **当前 Unified** | **`0/4`** | 每一窗都在中途下不出对冲单。**这是当前生产的裁决。** |
+| 未来 PM 代理 | `4/4` | 迁移反事实。**不能**用它恢复 Unified 下的执行。 |
+| 2022 深熊压力 | 清算 | PM 最坏 ratio `95.38%`、U-MDD `-78.7%`。压力窗，不计入四窗通过数。 |
 
-### 3.4 2026-07-17 生产同构复核裁决
+### 6.2 新四周期窗（canonical）
 
-完整报告：`/home/asfos/projects/binance-backtest/docs/backtest-result/2026-07-17_hl-btc-hodl_eth-overlay-production-sweep.md`。
+| 窗口 | Unified | Unified 首次失败 UTC | PM期末净BTC | PM净币收益 | PM U-MDD | PM最坏ratio |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| BULL_CYCLE | 下单失败/需注资 | 2023-05-28 22:15 | 6.4432 | +415.5% | -37.5% | 24.6% |
+| BEAR_CYCLE | 下单失败/需注资 | 2025-11-20 17:15 | 1.2823 | +2.6% | -52.3% | 1.6% |
+| FULL | 下单失败/需注资 | 2023-05-28 22:15 | 6.6374 | +431.0% | -52.8% | 24.6% |
+| BULL2_TO_BULL5 | 下单失败/需注资 | 2024-03-19 03:45 | 3.6674 | +193.4% | -37.5% | 1.6% |
 
-#### 3.4.1 回测口径
-
-| 项目 | 当前 Unified | 未来 PM |
+| 窗口 | UTC 左闭右开 | 含义 |
 | --- | --- | --- |
-| UBTC/BTC spot 抵押 | **0%**，不计入永续抵押 | BTC LTV 50%，清算阈值 75% |
-| USDC 借款 | 禁止负 USDC；发生即失败 | 允许自动借款，受 LTV、borrow/supply cap 与利息约束 |
-| BTC / ETH 杠杆 | 10x / 10x | 10x / 10x |
-| 账户风险门 | entry ratio 70%、maintenance 后可用额、下一次 BTC SHORT 储备、`$10` buffer | portfolio margin ratio `<95%`、实时 margin tiers、`$20` offset |
-| 初始资金 | `1 BTC + 0.25×起始BTC价格 USDC`，使 USDC 占初始总 NAV 20% | 相同资金，BTC 另作为 eligible collateral |
-| 裁决用途 | **决定当前生产是否安全** | 只评估未来迁移，不可替代 Unified |
+| `BULL_CYCLE` | `2023-01-09 → 2025-10-07` | BULL1～BULL5，独立冷启动 |
+| `BEAR_CYCLE` | `2025-10-07 → 2026-07-01` | BEAR1～BEAR5，独立冷启动 |
+| `FULL` | `2023-01-09 → 2026-07-01` | BULL + BEAR 的一条连续账户路径 |
+| `BULL2_TO_BULL5` | `2024-03-02 → 2025-10-07` | 排除 BULL1 的牛市区间，独立冷启动 |
 
-BTC/ETH 5m 与 funding 刷新至 `2026-07-17 06:45 UTC`；正式窗口固定为 NOBEAR、EX_W6、
-FULL_W6、W6_ONLY、LIVE_TAIL 五窗，均零洞并使用 UTC 日界。`LIVE_TAIL` 本次实际范围为
-`2026-06-08 → 2026-07-17 06:45 UTC`。2022 深熊仅作为附加压力窗，不计入正式通过数或排名；
-其 BTC/ETH `2021-10-01 → 2024-03-01` 缺口数据于 2026-07-16 从 Binance USD-M 公共 REST 下载，
-来源、范围、连续性与本地 parquet SHA256 已记录在 Git 跟踪的
-`backtest/data/_ext/{BTC,ETH}USDT_history_gap_meta.json`。旧 `unhedge_2x split` overlay-off 基线对
-五个正式窗加 2022 压力窗逐窗执行 `end_net_btc / fee / funding` 对拍，`6/6` 通过。
+`U-MDD` 按引擎口径带负号；`最坏ratio` 是正数。兄弟仓 btc-hodl 的报告对 U-MDD 取绝对值，
+**跨仓比较前先统一符号**。只有 `FULL` 是连续路径，不能用 `BULL_CYCLE × BEAR_CYCLE` 替代。
 
-#### 3.4.2 生存门总表
+### 6.2.1 近期尾窗观察（非 gate）
 
-| 方案 | Unified 正式五窗 | PM 正式五窗 | 2022 附加压力 | 当前生产裁决 | 核心结论 |
-| --- | :---: | :---: | --- | :---: | --- |
-| ETH off，仅 `unhedge_2x split` | **0/5** | **5/5** | Unified 下单失败；PM ratio `95.38%` 清算 | **不通过** | 当前 Unified 中，关闭 ETH 仍不能修复 BTC 10x 腿的保证金缺口；未来 PM 在正式五窗通过，但 2022 压力失败 |
-| 历史 `drop10/mult1/SL5/TP 1-1.5-2R` | **0/5** | **5/5** | Unified 下单失败；PM ratio `96.97%` 清算 | **不通过，已关闭** | 当前生产由 Unified 裁决，BTC 基座资金缺口仍在，ETH 还会增加尾部风险 |
-| 第一阶段 125 格 ETH sweep | **0/125** | **114/125** | 保留为独立压力披露，不计正式排名 | **联合 0/125** | Unified 无生存者；PM 有独立生存者，但不能替代当前 Unified 放行 |
-| PM 正式五窗第 1 名 | — | `drop10/mult1/SL10` | 仍须另看 2022 与 cap/利率压力 | **仅未来迁移候选** | 最差相对 baseline `+4.2%`，最坏 PM ratio `30.2%` |
-| 第二阶段细扫 | 未启动 | 未启动 | — | — | 无 Unified/联合生存者，按本轮规则停止 |
+四窗硬终点是 `2026-07-01`。这一窗只看之后的最新路径，**不计入通过窗口数、不参与参数排名**：
 
-结论要点：**关闭 ETH 是必要的风险收缩，但不能让整个策略通过全窗；BTC `unhedge_2x split` 的
-Unified 资金模型本身也未通过。**
+| 窗口 | UTC 左闭右开 | Unified | PM期末净BTC | PM净币收益 | PM U-MDD |
+| --- | --- | --- | ---: | ---: | ---: |
+| `RECENT_TAIL` | `2026-06-08 → 2026-08-18T07:00:00Z` | 下单失败/需注资 | 1.0528 | `-15.8%` | `-24.6%` |
 
-#### 3.4.3 ETH off 与历史 Overlay 参数逐窗结果
+⚠️ **这一窗为负。** 它不进 gate，但不代表可以不看：四窗硬终点之后的最新路径在亏。
+它是动态窗，跨报告逐数比较前必须先对齐终点（本次 `6844` 根 15m，新鲜度 `4.3` 分钟）。
 
-| 正式窗口 | ETH off Unified | ETH off PM净BTC / ratio | 历史参数 Unified首次失败 | 历史参数 PM净BTC / ratio | 历史参数 PM结论 |
-| --- | --- | ---: | --- | ---: | --- |
-| NOBEAR | 下单失败/需注资 | `3.9750 / 1.53%` | `2024-04-13 20:00 UTC` | `5.0331 / 4.31%` | 通过 |
-| EX_W6 | 下单失败/需注资 | `6.3083 / 24.59%` | `2023-05-01 01:45 UTC` | `9.0225 / 13.35%` | 通过 |
-| FULL_W6 | 下单失败/需注资 | `6.9914 / 24.59%` | `2023-05-01 01:45 UTC` | `9.1473 / 16.72%` | 通过 |
-| W6_ONLY | 下单失败/需注资 | `1.4284 / 1.59%` | `2026-01-29 18:00 UTC` | `1.3092 / 16.75%` | 通过 |
-| LIVE_TAIL | 下单失败/需注资 | `1.1334 / 1.59%` | `2026-06-25 22:00 UTC` | `1.0790 / 3.49%` | 通过 |
+### 6.3 「需注资/下单失败」到底是什么（必读）
 
-2022 结果保留为附加压力，不计入上表五窗通过数：
+以 `BEAR_CYCLE` 为例，Unified 第一次下不出单发生在 UTC `2025-11-20T17:15`：
 
-| 附加压力窗 | ETH off Unified | ETH off PM净BTC / ratio | 历史参数 Unified首次失败 | 历史参数 PM净BTC / ratio | 历史参数 PM结论 |
-| --- | --- | ---: | --- | ---: | --- |
-| 2022 深熊 | 下单失败/需注资 | `失败 / 95.38%` | `2022-01-21 02:30 UTC` | `失败 / 96.97%` | **清算** |
+| 项 | 值 |
+| --- | ---: |
+| 当时 BTC | `87,100` USD |
+| 账上 UBTC 现货 | `1.0074` BTC（≈ `87,744` USD） |
+| 需要开的等额 SHORT 名义 | `87,744` USD |
+| `10x` 初始保证金要求 | `8,774` USD |
+| Unified 认可的可用 USDC | `5,803` USD |
+| **缺口** | **`2,971` USD** |
 
-Unified 的共同失败机制是：20% 初始 USDC reserve 在路径中被 BTC LONG 浮亏、funding 与费用侵蚀；
-UBTC 又不能充当永续抵押，导致后续状态切换无法开出等额 BTC 10x LONG/SHORT。该失败在 ETH off 时已经存在。
+机理是 §3.1 的**抵押品模型**，不是策略选错方向，也不是钱不够多：
 
-#### 3.4.4 current gate 与 projected gate
+- 对冲腿的名义**被现货钉死**（现货永不卖出），所以现货越涨，所需保证金越大；
+- 而现金只能靠已实现对冲盈亏慢慢长，且 UBTC 一分钱都不算抵押；
+- 于是账上躺着 `87,744` USD 的 BTC，却被 `2,971` USD 的缺口卡死。
 
-| 窗口 | 下单前 current gate 通过、projected 拒绝 | 最坏 projected ratio | 最低 projected reserve headroom | 判断 |
-| --- | ---: | ---: | ---: | --- |
-| NOBEAR | 0 | 19.7% | `+$2,438` | 两闸一致 |
-| EX_W6 | 0 | 13.0% | `+$2,963` | 两闸一致 |
-| FULL_W6 | 0 | 13.0% | `+$2,963` | 两闸一致 |
-| W6_ONLY | **3 次** | 21.2% | **−$1,926** | current gate 低估下单后资金占用 |
-| LIVE_TAIL | 0 | 12.6% | `+$5,988` | 两闸一致 |
+**由此必须澄清两件事：**
 
-2022 附加压力结果为：current gate 通过但 projected gate 拒绝 **11 次**，最坏 projected ratio
-`27.9%`，最低 projected reserve headroom **`−$1,873`**；该结果保留但不计入正式五窗。
+1. **同一行的 `Unified` 与 `PM` 是两个互相独立的账户模型跑同一段行情**，不是「一个失败了的账户还赚了钱」。
+   Unified 失败的那一刻路径就停了，它**没有**期末收益；PM 列的数字属于另一条从未失败的路径。
+2. **兄弟仓 `btc-hodl`（OKX）同期收益高得多，主因也在这里**：OKX 统一账户按 haircut 把 BTC 现货计入
+   保证金，撞不到这堵墙。**跨平台比收益前必须先比抵押品规则**，否则是在比两件不同的事。
 
-历史低估主要来自下单后 maintenance/初始保证金令 reserve headroom 转负，并非 ratio 已经超过 70%。
-安全研究排名一律使用 projected gate；生产 gate 是否修改仍需独立确认与部署流程。
+补充证据：把 `usdc_reserve_ratio` 从 20% 一路提到 80%，`BEAR_CYCLE` 仍在**同一时刻**失败。
+提高 reserve 只救得了牛市段（40% 时 `BULL_CYCLE`/`FULL` 转为通过），救不了熊市段。
+**所以这不是一个可以靠调 reserve 解决的问题。**
 
-#### 3.4.5 历史 Overlay 参数压力结果
+### 6.4 市场状态台账切片（`FULL` 的同一条连续账户路径）
 
-| 压力项 | 失败窗口 | 最坏 PM ratio | 结论 |
-| --- | --- | ---: | --- |
-| ETH beta `2.0` | W6_ONLY、2022 | `95.6%+` | 清算 |
-| ETH SL 完全未成交 | W6_ONLY、2022 | `98.2% / 99.5%` | 清算 |
-| funding + PM 利率恶化 | 2022 | `100.5%` | 清算 |
-| PM 可用 cap 压缩至 `0.5 BTC / 25k USDC` | FULL_W6、2022 | `120.7% / 140.3%` | 清算 |
-| 人工避熊延迟 `0/1/3/7天` | Unified 仍失败 | — | 关闭 ETH 不能修复 BTC 基座资金门 |
+台账换代才要重跑，这张表是本轮的正题。走 PM 路径——Unified 在 `2023-05-28` 就断了，切不出十段可比收益。
 
-#### 3.4.6 最终裁决
+| 阶段 | 状态 | 净币收益 | U收益 | U-MDD | 阶段末净BTC |
+| --- | --- | ---: | ---: | ---: | ---: |
+| BULL1 | 单边涨 | `+59.9%` | `+481.7%` | `36.1%` | `1.9984` |
+| BULL2 | 横盘 | `+74.9%` | `+97.0%` | `37.5%` | `3.4950` |
+| BULL3 | 单边涨 | `+11.1%` | `+60.2%` | `12.6%` | `3.8836` |
+| BULL4 | 回调 | `+35.6%` | `+10.5%` | `36.6%` | `5.2671` |
+| BULL5 | 单边涨 | `+22.3%` | `+84.6%` | `16.6%` | `6.4432` |
+| BEAR1 | 单边跌 | `-7.9%` | `-37.1%` | `42.8%` | `5.9312` |
+| BEAR2 | 反弹（略涨） | `+8.5%` | `+23.6%` | `16.1%` | `6.4356` |
+| BEAR3 | 单边跌 | `+4.6%` | `-30.9%` | `37.6%` | `6.7339` |
+| BEAR4 | 反弹（略涨） | `+8.4%` | `+39.1%` | `21.5%` | `7.2969` |
+| BEAR5 | 单边跌 | `-9.0%` | `-35.1%` | `35.5%` | `6.6374` |
 
-| 问题 | 裁决 |
-| --- | --- |
-| 历史 ETH 参数安全吗？ | **否**；正式五窗 Unified `0/5`。PM 虽为 `5/5`，但只代表未来账户模型，且 2022 附加压力清算 |
-| 是否存在可替代的 ETH 参数？ | 当前 Unified **不存在**；125 格 Unified `0/125`、联合 `0/125`。PM 单独有 `114/125`，第 1 名为 `drop10/mult1/SL10`，不得替代 Unified 裁决 |
-| 关闭 ETH 后能否通过全窗？ | **当前 Unified 不能：`0/5`；未来 PM 能通过正式五窗：`5/5`，但在 2022 附加压力仍清算** |
-| 当前如何处置 ETH？ | **已全面关闭 ETH Overlay**；生产要求 ETH flat、ETH 挂单为 0，任何偏离均按异常处置 |
-| 关闭 ETH 是否已执行？ | **是**；`strategy.overlay.enable=false`，production lock 拒绝重启，ETH watcher paused |
-| 后续必须解决什么？ | BTC 基座的 10x sizing、USDC reserve 与全窗生存问题 |
+读法：
 
-任何重新启用 ETH、迁移 PM、修改 projected gate、调整 BTC sizing/杠杆或追加初始 reserve，均须用户确认后走
-“回测仓 → 实盘仓 → 测试 → 部署”。
+- 十段共享**同一条**连续路径，不是十次独立冷启动。**不能把各段收益相乘，也不能当十个独立胜率。**
+- 策略的币本位收益集中在 BULL 段；BEAR 段整体接近打平（`BEAR1..BEAR5` 合计
+  `6.4432 → 6.6374`，约 `+3.0%`），对冲腿把单边跌段的币本位损失基本抵住了——这正是策略设计目标。
+- 但 U 本位在 BEAR 段是明显负的，且逐段 U-MDD 长期在 `35%` 上下。**币不少 ≠ 不痛。**
+- 该表已用第二条独立算路（前缀截断重跑）逐边界校验，`10/10` 完全一致（绝对差 `0`）。
 
-### 3.5 2026-07-17 生产切换记录：ETH off
+### 6.5 模型边界
 
-| 项目 | 切换后生产状态 |
-| --- | --- |
-| 账户模式 | **Unified 不变**；本次没有迁移 PM |
-| BTC 策略 | `unhedge_2x split`，主引擎与 split watcher 继续运行 |
-| ETH Overlay 配置 | `strategy.overlay.enable=false`，production lock 固定为关闭 |
-| 切换前真仓 | ETH perp `0`，ETH 挂单 `0`，无需平仓或撤保护单 |
-| ETH watcher | no_agent `5d2bb126af99` 保持 paused |
-| 只读监控 | 日报继续显示 `overlay(off)` 并核对 ETH flat / 零挂单 |
-| 恢复条件 | 必须重新回测、用户确认、修改 production lock、测试并重新部署；不得只恢复 cron |
+- 行情与 funding 用 Binance BTCUSDT/ETHUSDT **代理** Hyperliquid；basis、mark、盘口、队列与 API
+  延迟未被逐笔还原。
+- split 回测用「盘中 stop 平多、下一根 15m 开盘补空」的保守代理；生产 watcher 通常更快，
+  **但不能把速度优势预先记为收益**。
+- Unified 失败代表**标准化冷启动路径**无法持续完成等额 10x 切换；它不是一次真实账户余额快照，
+  也不等价于「策略在真仓必然失败」。真仓必须以实时可用 USDC、maintenance 后可用额和真仓为准。
+- PM 结果是迁移反事实：账户模式尚未迁移，PM 的 margin tier、利率与 cap 都可能再变。
+- 本章数字是回测口径。§7 的 C-01 修复后，生产 split 路径已与该口径一致；
+  但代理误差（basis/盘口/延迟）依然存在，不能把回测数字当作可实现收益承诺。
 
-本次切换不改变 BTC FSM、不卖 UBTC、不调整 BTC 10x 杠杆、TP/SL/naked stop、UTC 日界或
-`usdc_reserve_ratio=0.20`。关闭 ETH 是独立的风险收缩动作，不代表当前 Unified 的 BTC 基座已经通过正式五窗。
+---
+
+## 7. 代码审计（2026-08-18，独立复核）
+
+覆盖：状态机、执行计划、主引擎、split watcher、账户快照、保护单、日报、配置锁与回测入口。
+基线为提交 `f420fbb` 的干净 HEAD。
+
+> **状态：六项全部已落地修复**，全量测试 `194 passed`。本轮没有部署 VPS、没有改 cron、
+> 没有恢复执行、没有操作真实订单。
+
+| 编号 | 严重度 | 问题 | 修复 |
+| --- | --- | --- | --- |
+| C-01 | **P0** | split 补空路径漏掉现货买回，且**与回测口径不一致** | split 计划加入现货买回；SHORT 按买回后的最新 UBTC 定量 |
+| C-02 | P1 | 暂停提交同时把 `variant` 改成 `base`，与 AGENTS.md P0 及自身注释矛盾 | 恢复 `variant=unhedge_2x`；暂停继续只由 `execution_target=none` 表达 |
+| C-03 | **P0** | LONG 保护单只信下单回包，回包缺 `orderId` 时静默留下无保护 LONG | 挂单重读 + 唯一性/数量/触发价校验；失败持久化 error、非零退出、不续 heartbeat |
+| C-04 | P1 | 现货买回只用账面 free USDC，未用已读取的 maintenance 后可用额 | Unified 下取两者较小值，再套 `0.999` 与 20% NAV reserve |
+| C-05 | P1 | 日报只看本地 stop anchor，不核对交易所挂单唯一性 | 日报新增账户模式、真实 stop 数量/OID/qty/trigger 与保护错误核对 |
+| C-06 | P2 | `_maintain_long_stop` 的 `intent is None` 分支撤单未 try/except，且整支 `return []` 使撤单不进审计流水 | 与同函数其它分支对齐：try/except + 记账并返回 audit |
+
+**C-01 是本轮最重要的发现，且比「内部不一致」更严重：**
+
+- 修复前的生产：`complete_split_hedge` 只发 `(stop filled, perp_short sell)`，**没有现货买入意图**。
+  stop 释放出的保证金与已实现盈亏留在 USDC 里，不转成 UBTC。
+- 回测：`close_btc_long(..., buy_profit=True)`（`hl_btc_hodl_eth_overlay_production_sweep.py:668-671`
+  → `:581-582`）**会**买回现货，随后的 SHORT 按**变大后**的现货规模开。
+- 即两条路径落到同一个 `HEDGED` 状态，但**账本不同**——§6 的收益数字曾假设了一次生产不会执行的买回。
+  修复后两侧口径一致。
+- 注：SHORT 的**下单量**本身从来不受影响——`_execute_event_live` 按实时 `s.spot_btc` 重新定量。
+  缺的只是买回这一步。
+
+**C-03 修复前的风险窗口**：回包缺 `orderId` → `state.long_stop_oid` 不被设置 → 不抛异常 →
+本 tick 正常结束。此时 `NAKED_LONG` 持有真实 LONG 但盘口无保护单；split watcher 因
+`no_long_stop_anchor` 跳过，最长到下一根 15m tick 才自愈。
+
+**C-04 的副作用已记账**：改用 `min(free, available_after_maintenance)` 会让生产**买得比回测少**，
+即引入一处新的回测/生产偏差（方向是安全的）。这是有意的保守选择，不是新缺陷。
+
+---
+
+## 8. 当前裁决与恢复条件
+
+### 8.1 裁决
+
+- **本仓保持暂停**（`execution_target=none`）。本轮回测**没有**给出恢复执行的理由。
+- Unified 新四周期窗 `0/4` 是当前账户模型下的结论；PM `4/4` 是迁移反事实，**不构成恢复依据**。
+- ETH Overlay 保持关闭，watcher 保持 paused。
+- 本轮没有部署 VPS、没有改 cron、没有恢复执行、没有操作真实订单。
+
+### 8.2 恢复执行前必须重新读取的真值
+
+不能只看本地 JSON 或 Dashboard：
+
+1. HL 账户 snapshot：`account_mode`、真实可用 USDC、maintenance 后可用额；
+2. UBTC 现货存在；`NAKED_LONG` 时 BTC LONG≈UBTC 且 SHORT=0，`HEDGED` 时 LONG=0 且 SHORT≈UBTC；
+3. ETH perp flat 且 ETH 挂单为 0；
+4. BTC 挂单属于本策略命名空间，且 LONG 保护单满足 §2.4 的唯一性不变量；
+5. 本地 FSM 与上述真仓双向一致，冲突即 fail-closed。
+
+### 8.3 恢复授权边界
+
+- 恢复执行、改参数、改策略族、重启 ETH Overlay，**任一项都需要用户明确授权**。
+- 参数或策略族变更必须先在 `binance-backtest` 过回测并通过新四周期窗 gate。
+- §7 的六项已全部修复；恢复执行前应在 report-only / 日报上先验收这些修复。
+- 旧「正式五窗」已于 2026-08-18 废除，gate 改为新四周期窗；该换代已写入
+  `rules/backtest-logic.md` §4.3.1。**旧五窗的历史数值不可与四窗逐数比较。**
