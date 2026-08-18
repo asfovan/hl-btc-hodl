@@ -373,6 +373,10 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     )
 
     # --- drift triage ---
+    if str(snapshot.account_mode or "") != "unified":
+        r.flags.append(f"🚨 account mode is not unified:{snapshot.account_mode or 'unknown'}")
+    if state.protection_status == "error":
+        r.flags.append(f"🚨 base long protection error:{state.protection_error or 'unknown'}")
     if not r.state_match:
         r.flags.append(f"🚨 state desync: local FSM={st} but real positions imply {apparent} "
                        "(missed fill / missed tick / manual intervention?)")
@@ -393,6 +397,31 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
     if (is_naked and variant == VARIANT_UNHEDGE_2X
             and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor):
         r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
+    if is_naked and variant == VARIANT_UNHEDGE_2X and r.real_long_btc > _TOL_BTC:
+        stops = list(snapshot.long_stops)
+        if len(stops) != 1:
+            r.flags.append(f"🚨 live long must have exactly one reduce-only SL:{len(stops)}")
+        else:
+            stop = stops[0]
+            live_oid = int(stop.get("oid") or 0)
+            live_qty = _f(stop.get("sz"))
+            live_trigger = _f(stop.get("trigger_px"))
+            qty_tol = max(1e-8, r.real_long_btc * 0.01)
+            trigger_tol = max(1.0, stop_trigger * 0.002)
+            if not state.long_stop_oid or live_oid != int(state.long_stop_oid):
+                r.flags.append(
+                    f"🚨 long SL oid mismatch:local={state.long_stop_oid or 0}/live={live_oid}"
+                )
+            if abs(live_qty - r.real_long_btc) > qty_tol:
+                r.flags.append(
+                    f"🚨 long SL qty mismatch:position={r.real_long_btc:.8f}/stop={live_qty:.8f}"
+                )
+            if stop_trigger <= 0.0 or abs(live_trigger - stop_trigger) > trigger_tol:
+                r.flags.append(
+                    f"🚨 long SL trigger mismatch:expected={stop_trigger:.2f}/live={live_trigger:.2f}"
+                )
+    elif snapshot.long_stops:
+        r.flags.append(f"🚨 unexpected BTC long SL orders:{len(snapshot.long_stops)}")
     if not r.flags:
         r.flags.append("✅ reconciled (state / real spot / perp / liq buffer all consistent)")
     return r

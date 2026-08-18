@@ -82,7 +82,17 @@ def _reserved_spot_buy_qty(s: AccountSnapshot, cfg: dict[str, Any], price: float
     if price <= 0.0:
         return 0.0
     nav = s.equity_usd + s.spot_btc * price
-    spendable = max(0.0, s.spot_usdc_free * 0.999 - _usdc_reserve_ratio(cfg) * nav)
+    free_usdc = max(0.0, s.spot_usdc_free)
+    if str(s.account_mode or "") == "unified":
+        # Unified spot cash can be nominally free while still required by the
+        # cross-perp maintenance calculation.  Hyperliquid exposes the stricter
+        # spendable truth separately; a missing/zero value therefore fails
+        # closed instead of falling back to the larger bookkeeping balance.
+        free_usdc = min(
+            free_usdc,
+            max(0.0, s.spot_usdc_available_after_maintenance),
+        )
+    spendable = max(0.0, free_usdc * 0.999 - _usdc_reserve_ratio(cfg) * nav)
     return spendable / price
 
 
@@ -121,9 +131,12 @@ def _position_invariant_errors(
     *,
     variant: str,
     min_btc: float = 1e-8,
+    require_unified: bool = False,
 ) -> list[str]:
     """Return exchange-truth violations for one canonical FSM state."""
     errors: list[str] = []
+    if require_unified and str(snapshot.account_mode or "") != "unified":
+        errors.append(f"account_mode_not_unified:{snapshot.account_mode or 'unknown'}")
     tol = max(min_btc, 1e-5, snapshot.spot_btc * 0.002)
     if snapshot.spot_btc <= min_btc:
         errors.append("no_spot_ubtc")
@@ -181,8 +194,14 @@ def _require_live_invariants(
     *,
     variant: str,
     context: str,
+    require_unified: bool = False,
 ) -> None:
-    errors = _position_invariant_errors(state_name, snapshot, variant=variant)
+    errors = _position_invariant_errors(
+        state_name,
+        snapshot,
+        variant=variant,
+        require_unified=require_unified,
+    )
     if errors:
         raise RuntimeError(f"live_position_invariant_failed:{context}:{','.join(errors)}")
 
@@ -585,28 +604,48 @@ def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool, price
     return execute_routes(client, routes, dry_run=not live)
 
 
-def _cancel_long_stops(snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any, state: BotState, *, live: bool) -> list[dict[str, Any]]:
-    """Cancel resting reduce-only long-stop triggers when leaving NAKED_LONG.
+def _long_stop_matches(stop: dict[str, Any], intent: OrderIntent) -> bool:
+    trigger_ok = abs(_f(stop.get("trigger_px")) - intent.trigger_px) <= max(
+        1.0,
+        intent.trigger_px * 0.002,
+    )
+    qty_ok = abs(_f(stop.get("sz")) - intent.qty_btc) <= max(
+        1e-8,
+        intent.qty_btc * 0.01,
+    )
+    return trigger_ok and qty_ok
 
-    A `cross_dn`/`naked_stop` HEDGE transition closes the long leg but does not
-    consume the resting intrabar stop; without this it is orphaned on the book.
-    """
+
+def _verify_long_stop_truth(
+    account: Any,
+    cfg: dict[str, Any],
+    intent: OrderIntent | None,
+) -> dict[str, Any] | None:
+    """Require exchange truth to show zero or exactly one canonical LONG SL."""
     symbol = (cfg.get("execution", {}) or {}).get("perp_symbol", "BTC")
-    out: list[dict[str, Any]] = []
-    if live:
-        for stop in snapshot.long_stops:
-            oid = stop.get("oid")
-            if oid is None:
-                continue
-            try:
-                client.cancel(symbol, int(oid))
-                out.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(oid)}, "local_only": False})
-            except Exception as exc:  # noqa: BLE001 - surface but do not abort the transition
-                out.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(oid)}, "error": str(exc)})
-    state.long_stop_oid = None
-    state.long_stop_trigger = 0.0
-    state.long_stop_qty = 0.0
-    return out
+    last: tuple[dict[str, Any], ...] = ()
+    for attempt in range(3):
+        snapshot = _retry_call(
+            lambda: account.snapshot(symbol=symbol, spot_token="UBTC"),
+            attempts=3,
+            backoff_seconds=0.5,
+        )
+        last = tuple(snapshot.long_stops)
+        if intent is None:
+            if not last:
+                return None
+        elif len(last) == 1 and _long_stop_matches(last[0], intent):
+            return last[0]
+        if attempt < 2:
+            time.sleep(0.5 * (attempt + 1))
+    if intent is None:
+        raise RuntimeError(f"long_stop_protection_failed:expected_zero:live={len(last)}")
+    matching = sum(1 for stop in last if _long_stop_matches(stop, intent))
+    raise RuntimeError(
+        "long_stop_protection_failed:"
+        f"expected_unique:live={len(last)}:matching={matching}:"
+        f"trigger={intent.trigger_px:.8f}:qty={intent.qty_btc:.8f}"
+    )
 
 
 def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[str, Any], client: Any,
@@ -616,22 +655,32 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
         return []
     intent = long_stop_intent(state.strategy, snapshot.perp_long_qty, params)
     existing = list(snapshot.long_stops)
+    production_lock = bool((cfg.get("execution") or {}).get("production_lock", False))
     if intent is None:
+        audit: list[dict[str, Any]] = []
         if live:
             symbol = (cfg.get("execution", {}) or {}).get("perp_symbol", "BTC")
             for stop in existing:
-                client.cancel(symbol, int(stop["oid"]))
+                # Mirror the other branches: record the cancel instead of letting a
+                # single failure abort the tick. Under production_lock the truth
+                # re-read below still fails closed if any stop actually survived.
+                try:
+                    client.cancel(symbol, int(stop["oid"]))
+                    audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}})
+                except Exception as exc:  # noqa: BLE001
+                    audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}, "error": str(exc)})
+            if production_lock:
+                if account is None:
+                    raise RuntimeError("long_stop_protection_failed:missing_account")
+                _verify_long_stop_truth(account, cfg, None)
             state.long_stop_oid = None
             state.long_stop_trigger = 0.0
             state.long_stop_qty = 0.0
-        return []
+            state.protection_status = "not_required"
+            state.protection_error = ""
+        return audit
 
-    def _matches(stop: dict[str, Any]) -> bool:
-        trigger_ok = abs(_f(stop.get("trigger_px")) - intent.trigger_px) <= max(1.0, intent.trigger_px * 0.002)
-        qty_ok = abs(_f(stop.get("sz")) - intent.qty_btc) <= max(1e-8, intent.qty_btc * 0.01)
-        return trigger_ok and qty_ok
-
-    match = next((s for s in existing if _matches(s)), None)
+    match = next((s for s in existing if _long_stop_matches(s, intent)), None)
     if match is not None:
         audit: list[dict[str, Any]] = []
         if live:
@@ -644,9 +693,16 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
                     audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}})
                 except Exception as exc:  # noqa: BLE001
                     audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}, "error": str(exc)})
-        state.long_stop_oid = int(match["oid"])
-        state.long_stop_trigger = _f(match.get("trigger_px"))
-        state.long_stop_qty = _f(match.get("sz"))
+        verified = match
+        if live and production_lock:
+            if account is None:
+                raise RuntimeError("long_stop_protection_failed:missing_account")
+            verified = _verify_long_stop_truth(account, cfg, intent) or match
+        state.long_stop_oid = int(verified["oid"])
+        state.long_stop_trigger = _f(verified.get("trigger_px"))
+        state.long_stop_qty = _f(verified.get("sz"))
+        state.protection_status = "protected"
+        state.protection_error = ""
         return audit
 
     event = type("StopEvent", (), {"intents": (intent,)})()
@@ -664,6 +720,18 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
                     audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}})
                 except Exception as exc:  # noqa: BLE001
                     audit.append({"method": "cancel", "kwargs": {"symbol": symbol, "oid": int(stop["oid"])}, "error": str(exc)})
+        if production_lock:
+            if account is None:
+                raise RuntimeError("long_stop_protection_failed:missing_account")
+            verified = _verify_long_stop_truth(account, cfg, intent)
+            assert verified is not None
+            state.long_stop_oid = int(verified["oid"])
+            state.long_stop_trigger = _f(verified.get("trigger_px"))
+            state.long_stop_qty = _f(verified.get("sz"))
+        if not state.long_stop_oid:
+            raise RuntimeError("long_stop_protection_failed:missing_order_id")
+        state.protection_status = "protected"
+        state.protection_error = ""
     return audit
 
 
@@ -738,7 +806,12 @@ def run_once(
         last_errors: list[str] = []
         for attempt in range(3):
             last_snapshot = snapshot_now()
-            last_errors = _position_invariant_errors(state_name, last_snapshot, variant=variant)
+            last_errors = _position_invariant_errors(
+                state_name,
+                last_snapshot,
+                variant=variant,
+                require_unified=production_lock,
+            )
             if not last_errors:
                 return last_snapshot
             if attempt < 2:
@@ -750,6 +823,31 @@ def run_once(
     store = StateStore(store_path)
     state_exists = Path(store_path).exists()
     state = store.load() if state_exists else _fresh_from_snapshot(snapshot, signal.last_price, variant=variant)
+
+    def maintain_long_protection(
+        target_state: BotState,
+        target_snapshot: AccountSnapshot,
+        *,
+        price: float,
+    ) -> list[dict[str, Any]]:
+        try:
+            return _maintain_long_stop(
+                target_state,
+                target_snapshot,
+                cfg,
+                client,
+                params,
+                live=live,
+                price=price,
+                account=account,
+            )
+        except Exception as exc:
+            target_state.protection_status = "error"
+            target_state.protection_error = f"{type(exc).__name__}:{exc}"
+            if live:
+                target_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                store.save(target_state)
+            raise
     # Persist the live daily EMA21 + close so the dashboard can render EMA21 /
     # deviation and recompute the cross-down trigger (mirrors hl-btc-lever). As
     # BotState fields these carry through every replace()/save path below.
@@ -868,7 +966,12 @@ def run_once(
     is_split = bool(is_split and _long_stop_filled(state, snapshot, account))
 
     if not gap_frozen and live and production_lock and not is_split:
-        errors = _position_invariant_errors(state.strategy.state, snapshot, variant=variant)
+        errors = _position_invariant_errors(
+            state.strategy.state,
+            snapshot,
+            variant=variant,
+            require_unified=production_lock,
+        )
         repairable_long_gap = bool(
             errors
             and variant == VARIANT_UNHEDGE_2X
@@ -890,6 +993,7 @@ def run_once(
                 snapshot,
                 variant=variant,
                 context="pre_trade",
+                require_unified=production_lock,
             )
 
     if gap_frozen:
@@ -924,6 +1028,7 @@ def run_once(
         next_state.long_stop_oid = None
         next_state.long_stop_trigger = 0.0
         next_state.long_stop_qty = 0.0
+        audits.extend(maintain_long_protection(next_state, snapshot, price=signal.last_price))
         next_state.last_price = signal.last_price
         if live:
             next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -958,9 +1063,6 @@ def run_once(
                     audits.extend(_execute_event(event, cfg, client, live=live, price=sig.last_price,
                                                  account=account, params=params))
                     action_note = f"{decision.action}:{decision.reason}"
-                    if decision.action == HEDGE:
-                        # Leaving NAKED_LONG: drop the orphaned resting long-stop trigger.
-                        audits.extend(_cancel_long_stops(snapshot, cfg, client, next_state, live=live))
                     if live:
                         refreshed = (
                             confirmed_snapshot(event.state_to, context="post_transition")
@@ -976,11 +1078,7 @@ def run_once(
                         production_lock=live and production_lock,
                     )
                     next_state.strategy = apply_fill(next_state.strategy, decision.action, anchor)[0]
-                    if decision.action == UNHEDGE and live:
-                        audits.extend(_maintain_long_stop(
-                            next_state, snapshot, cfg, client, params,
-                            live=live, price=sig.last_price, account=account,
-                        ))
+                    audits.extend(maintain_long_protection(next_state, snapshot, price=sig.last_price))
                     next_state.last_price = sig.last_price
                     if live:
                         next_state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1003,9 +1101,10 @@ def run_once(
                                 if production_lock
                                 else snapshot_now()
                             )
-                        stop_audit = _maintain_long_stop(
-                            state, snapshot, cfg, client, params,
-                            live=live, price=sig.last_price, account=account,
+                        stop_audit = maintain_long_protection(
+                            state,
+                            snapshot,
+                            price=sig.last_price,
                         )
                         audits.extend(stop_audit)
                         state.last_price = sig.last_price
@@ -1024,9 +1123,10 @@ def run_once(
                         if production_lock
                         else snapshot_now()
                     )
-                audits.extend(_maintain_long_stop(
-                    state, snapshot, cfg, client, params,
-                    live=live, price=signal.last_price, account=account,
+                audits.extend(maintain_long_protection(
+                    state,
+                    snapshot,
+                    price=signal.last_price,
                 ))
                 state.last_price = signal.last_price
                 state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")

@@ -110,6 +110,7 @@ def complete_split_hedge(
         state_to=HEDGED,
         intents=(
             OrderIntent("perp_long_stop", "filled", long_stop_qty, reduce_only=True, trigger_px=trigger_px),
+            OrderIntent("spot", "buy", note="use_live_free_usdc"),
             OrderIntent("perp_short", "sell", spot_btc),
         ),
     )

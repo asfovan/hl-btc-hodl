@@ -119,8 +119,15 @@ def test_reconciled_emits_positive_heartbeat(tmp_path) -> None:
     cfg = _config(tmp_path, execution_target="mainnet")
     _seed_naked(cfg, spot=1.0, long_qty=1.0)
     config = load_config(str(cfg))
-    snap = AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=100.0,
-                           perp_upl=5.0, equity_usd=120.0)
+    snap = AccountSnapshot(
+        spot_btc=1.0,
+        perp_long_qty=1.0,
+        perp_long_entry=100.0,
+        perp_upl=5.0,
+        equity_usd=120.0,
+        account_mode="unified",
+        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+    )
     r = reconcile(config, client=FakeClient(),
                   account=FakeAccount(snap, _user_state(liq="60.0")),
                   signal=_signal(100.0))

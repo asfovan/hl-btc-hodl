@@ -162,7 +162,10 @@ class FillSequenceAccount(SequenceAccount):
 
 
 class MutableAccount(FakeAccount):
-    pass
+    def __init__(self, snap: AccountSnapshot, *, order_status: dict | None = None) -> None:
+        if not snap.account_mode:
+            snap = replace(snap, account_mode="unified")
+        super().__init__(snap, order_status=order_status)
 
 
 class MutableClient(FakeClient):
@@ -216,6 +219,47 @@ class MutableClient(FakeClient):
         self.calls.append(("market_close", kwargs))
         return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": price}
 
+    def spot_market_buy(self, **kwargs):
+        filled = float(kwargs["qty_btc_est"])
+        snap = self.account.snap
+        spent = filled * 100.0
+        self.account.snap = replace(
+            snap,
+            spot_btc=snap.spot_btc + filled,
+            spot_usdc_free=max(0.0, snap.spot_usdc_free - spent),
+            spot_usdc_available_after_maintenance=max(
+                0.0,
+                snap.spot_usdc_available_after_maintenance - spent,
+            ),
+        )
+        self.calls.append(("spot_market_buy", kwargs))
+        return {"orderId": len(self.calls), "executedQty": filled, "avgPrice": "100"}
+
+    def place_trigger(self, **kwargs):
+        snap = self.account.snap
+        oid = len(self.calls) + 1
+        stop = {
+            "oid": oid,
+            "trigger_px": float(kwargs["trigger_px"]),
+            "sz": float(kwargs["sz"]),
+            "is_buy": False,
+            "reduce_only": True,
+        }
+        self.account.snap = replace(snap, long_stops=tuple(snap.long_stops) + (stop,))
+        self.calls.append(("place_trigger", kwargs))
+        return {"orderId": oid, "resting": True}
+
+    def cancel(self, symbol, oid):
+        snap = self.account.snap
+        self.account.snap = replace(
+            snap,
+            long_stops=tuple(
+                stop for stop in snap.long_stops if int(stop.get("oid") or 0) != int(oid)
+            ),
+        )
+        self.calls.append(("cancel", {"symbol": symbol, "oid": oid}))
+        return {"status": "ok"}
+
 
 def _base_config(tmp_path: Path, *, production: bool = False) -> Path:
     cfg = _config(tmp_path, execution_target="mainnet" if production else "none")
@@ -265,6 +309,20 @@ def test_reserved_spot_buy_qty_formula_and_disabled_mode() -> None:
     assert abs(se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=0.0), 50.0) - (100.0 * 0.999 / 50.0)) < 1e-12
     assert abs(se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=-1.0), 50.0) - (100.0 * 0.999 / 50.0)) < 1e-12
     assert se._reserved_spot_buy_qty(s, _live_cfg(reserve_ratio=2.0), 50.0) == 0.0
+
+
+def test_reserved_spot_buy_uses_unified_available_after_maintenance() -> None:
+    cfg = _live_cfg(reserve_ratio=0.0)
+    unified = AccountSnapshot(
+        spot_btc=1.0,
+        spot_usdc_free=100.0,
+        spot_usdc_available_after_maintenance=25.0,
+        account_mode="unified",
+    )
+    missing_truth = replace(unified, spot_usdc_available_after_maintenance=0.0)
+
+    assert se._reserved_spot_buy_qty(unified, cfg, 100.0) == 25.0 * 0.999 / 100.0
+    assert se._reserved_spot_buy_qty(missing_truth, cfg, 100.0) == 0.0
 
 
 def test_live_unhedge_spot_buy_reserves_usdc_and_opens_long() -> None:
@@ -1067,7 +1125,11 @@ def test_production_unhedge_fails_closed_on_missing_live_long(tmp_path) -> None:
             str(cfg),
             execute=True,
             client=client,
-            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0)),
+            account=FakeAccount(AccountSnapshot(
+                spot_btc=1.0,
+                perp_long_qty=0.0,
+                account_mode="unified",
+            )),
             signal=signal,
             now_ms=2000,
         )
@@ -1078,6 +1140,30 @@ def test_production_unhedge_fails_closed_on_missing_live_long(tmp_path) -> None:
 
     assert client.calls == []
     assert not (tmp_path / "state.json").exists()
+
+
+def test_production_fails_closed_when_account_mode_is_not_unified(tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    signal = MarketSignal(1000, 101.0, 101.0, 100.0, 100.0, 101.0)
+
+    try:
+        run_once(
+            str(cfg),
+            execute=True,
+            client=FakeClient(),
+            account=FakeAccount(AccountSnapshot(
+                spot_btc=1.0,
+                perp_long_qty=1.0,
+                perp_long_entry=100.0,
+                account_mode="portfolio_margin",
+            )),
+            signal=signal,
+            now_ms=2000,
+        )
+    except RuntimeError as exc:
+        assert "account_mode_not_unified:portfolio_margin" in str(exc)
+    else:
+        raise AssertionError("expected production account-mode failure")
 
 
 def test_production_unhedge_retries_partial_short_and_commits_only_after_truth_matches(monkeypatch, tmp_path) -> None:
@@ -1109,7 +1195,12 @@ def test_production_unhedge_does_not_commit_when_exchange_truth_never_reaches_ta
             str(cfg),
             execute=True,
             client=client,
-            account=FakeAccount(AccountSnapshot(spot_btc=1.0, perp_long_qty=1.0, perp_long_entry=95.0)),
+            account=FakeAccount(AccountSnapshot(
+                spot_btc=1.0,
+                perp_long_qty=1.0,
+                perp_long_entry=95.0,
+                account_mode="unified",
+            )),
             signal=signal,
             now_ms=2000,
         )
@@ -1149,6 +1240,9 @@ def test_production_unhedge_saves_weighted_close_short_fill_as_naked_entry(monke
     saved = json.loads(state_path.read_text(encoding="utf-8"))
     assert saved["strategy"]["state"] == "NAKED_LONG"
     assert abs(saved["strategy"]["naked_entry"] - 91.2) < 1e-12
+    assert saved["protection_status"] == "protected"
+    assert saved["protection_error"] == ""
+    assert len(account.snap.long_stops) == 1
     closes = [kwargs["sz"] for name, kwargs in client.calls if name == "market_close"]
     assert closes == [1.0, 0.6]
 
@@ -1216,6 +1310,70 @@ def test_production_split_saves_confirmed_short_entry(monkeypatch, tmp_path) -> 
     assert saved["strategy"]["hedge_low"] == 94.25
 
 
+def test_production_split_buys_ubtc_before_sizing_short(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    _seed_naked_state(cfg, long_stop_trigger=95.0)
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    account = MutableAccount(
+        AccountSnapshot(
+            spot_btc=1.0,
+            spot_usdc_free=100.0,
+            spot_usdc_available_after_maintenance=100.0,
+            perp_long_qty=0.0,
+        ),
+        order_status={"status": "filled"},
+    )
+    client = MutableClient(account, open_prices=[94.25])
+    signal = MarketSignal(1000, 100.0, 99.0, 100.0, 100.0, 94.0)
+
+    run_once(str(cfg), execute=True, client=client, account=account, signal=signal, now_ms=2000)
+
+    methods = [name for name, _ in client.calls]
+    assert methods.index("spot_market_buy") < methods.index("market_open")
+    short_call = next(kwargs for name, kwargs in client.calls if name == "market_open")
+    assert short_call["is_buy"] is False
+    assert short_call["sz"] == account.snap.spot_btc
+    assert short_call["sz"] > 1.0
+
+
+def test_production_unprotected_long_persists_error_and_skips_heartbeat(monkeypatch, tmp_path) -> None:
+    cfg = _production_config(tmp_path)
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({
+        "strategy": {"state": "NAKED_LONG", "naked_entry": 100.0,
+                     "hedge_entry": 0.0, "hedge_low": 0.0},
+        "last_bar_ms": 1000,
+    }), encoding="utf-8")
+    monkeypatch.setattr(se.time, "sleep", lambda _seconds: None)
+    signal = MarketSignal(1000, 101.0, 101.0, 100.0, 100.0, 101.0)
+    account = FakeAccount(AccountSnapshot(
+        spot_btc=1.0,
+        perp_long_qty=1.0,
+        perp_long_entry=100.0,
+        account_mode="unified",
+    ))
+
+    try:
+        run_once(
+            str(cfg),
+            execute=True,
+            client=FakeClient(),
+            account=account,
+            signal=signal,
+            now_ms=2000,
+        )
+    except RuntimeError as exc:
+        assert "long_stop_protection_failed" in str(exc)
+    else:
+        raise AssertionError("expected protection verification failure")
+
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    assert saved["strategy"]["state"] == "NAKED_LONG"
+    assert saved["protection_status"] == "error"
+    assert "long_stop_protection_failed" in saved["protection_error"]
+    assert not (tmp_path / "main_engine_heartbeat.json").exists()
+
+
 def test_live_reconcile_opens_missing_long_above_old_point_zero_one_cap() -> None:
     state = se.BotState.fresh()
     state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
@@ -1258,3 +1416,44 @@ def test_reconcile_requires_enabled_risk_gate_naked_state_and_no_short() -> None
     assert se._maintain_naked_overlay(
         state, with_short, cfg, FakeClient(), StrategyParams(), live=False, price=100.0
     ) == []
+
+
+def test_maintain_long_stop_audits_cancels_and_survives_cancel_failure() -> None:
+    """intent is None 分支：撤单必须进审计流水，且单次撤单失败不得掀翻整拍。
+
+    其它分支都是 try/except + 记账；这一分支曾经既不记账（直接 return []）也不兜异常，
+    一次 cancel 抛错就会中止整个 tick。production_lock 下的真值重读仍然 fail-closed，
+    所以兜住异常不会放松安全性。
+    """
+    class _Client:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def cancel(self, symbol: str, oid: int) -> None:
+            self.calls.append(int(oid))
+            if int(oid) == 1002:
+                raise RuntimeError("exchange rejected cancel")
+
+    # naked_entry=0 -> long_stop_intent 返回 None（离开 NAKED_LONG 的保护单清理路径）
+    state = se.BotState(strategy=StrategyState(state=NAKED_LONG, naked_entry=0.0))
+    snapshot = AccountSnapshot(
+        spot_btc=1.0,
+        perp_long_qty=0.0,
+        long_stops=({"oid": 1001, "trigger_px": 95.0, "sz": 1.0},
+                    {"oid": 1002, "trigger_px": 95.0, "sz": 1.0}),
+    )
+    cfg = {"execution": {"perp_symbol": "BTC"}, "strategy": {"variant": "unhedge_2x"}}
+    client = _Client()
+
+    audit = se._maintain_long_stop(
+        state, snapshot, cfg, client,
+        StrategyParams(tp_pct=4.0, sl_pct=3.0, naked_stop_pct=5.0),
+        live=True, price=100.0, account=None,
+    )
+
+    assert client.calls == [1001, 1002]
+    assert len(audit) == 2
+    assert audit[0].get("error") is None
+    assert "exchange rejected cancel" in audit[1]["error"]
+    assert state.long_stop_oid is None
+    assert state.protection_status == "not_required"

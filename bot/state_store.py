@@ -19,6 +19,8 @@ class BotState:
     long_stop_oid: int | None = None
     long_stop_trigger: float = 0.0
     long_stop_qty: float = 0.0
+    protection_status: str = ""
+    protection_error: str = ""
     # HL fills do not expose our own client order prefix reliably. Persist bot
     # spot-buy order ids so automatic cashflow sync can exclude strategy buys.
     bot_spot_oids: list[int] = field(default_factory=list)
@@ -51,6 +53,8 @@ class StateStore:
             long_stop_oid=raw.get("long_stop_oid"),
             long_stop_trigger=float(raw.get("long_stop_trigger") or 0.0),
             long_stop_qty=float(raw.get("long_stop_qty") or 0.0),
+            protection_status=str(raw.get("protection_status") or ""),
+            protection_error=str(raw.get("protection_error") or ""),
             bot_spot_oids=[int(x) for x in raw.get("bot_spot_oids") or []],
             last_price=float(raw.get("last_price") or 0.0),
             ema_i=(float(raw["ema_i"]) if raw.get("ema_i") is not None else None),

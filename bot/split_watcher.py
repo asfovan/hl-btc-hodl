@@ -20,7 +20,8 @@ Design choices (vs the btc-hodl blueprint that re-implements the transition):
   it from the stored stop order (still open/canceled/filled), not from a rebound
   price heuristic.
 
-Run one live research poll (production base must keep this disabled):
+Run one live poll. It places orders only when the config target is ``mainnet``
+and the CLI second gate is present; the committed ``none`` target skips:
     python -m bot.split_watcher --once --execute
 
 Short fast-poll loop, suitable for a per-minute cron wrapper:

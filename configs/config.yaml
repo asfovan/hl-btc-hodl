@@ -23,7 +23,7 @@ execution:
 
 strategy:
   # 生产定档 = unhedge_2x split：NAKED_LONG 持 UBTC + 等额 BTC LONG，HEDGED 持 UBTC + 等额 BTC SHORT。
-  variant: base
+  variant: unhedge_2x
   symbol: BTC
   base: 15m
   ema_timeframe: 1d

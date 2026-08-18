@@ -49,7 +49,11 @@ def test_long_stop_and_split_require_persisted_stop_quantity() -> None:
 
     event = complete_split_hedge(state, long_stop_qty=1.0, spot_btc=1.1, trigger_px=95.0)
     assert event.reason == "naked_stop_split"
-    assert _legs(event) == [("perp_long_stop", "filled"), ("perp_short", "sell")]
+    assert _legs(event) == [
+        ("perp_long_stop", "filled"),
+        ("spot", "buy"),
+        ("perp_short", "sell"),
+    ]
 
 
 def test_base_plan_never_creates_perp_long() -> None:
