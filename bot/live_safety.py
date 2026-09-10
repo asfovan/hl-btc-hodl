@@ -89,7 +89,7 @@ def order_gate(account, state, eth):
         cloid = order.get('cloid') or ''
         if coin == 'ETH':
             raise RuntimeError('ETH orders are forbidden')
-        if cloid in allowed:
+        if coin == 'BTC' and cloid in allowed:
             continue
         owned = (order.get('oid') == state.long_stop_oid or order.get('oid') in old_oids
                  or str(cloid).startswith(PREFIX))

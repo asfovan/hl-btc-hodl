@@ -139,7 +139,8 @@ def run(cfg, client, account, info, *, signal=None, now_ms=None):
                 assessed = assess_hold_history(state, new, params=params, base_ms=interval,
                     max_bars=min(8, int(settings.get('max_hold_bars', 8))))
                 blocker = operational_truth_error(state, btc=snapshot, eth=eth,
-                    open_orders=account.open_orders(), sz_decimals=decimals)
+                    open_orders=account.open_orders(), sz_decimals=decimals,
+                    stop_fraction=params.naked_stop_frac)
                 _canonical(state, snapshot, decimals)
                 if assessed.eligible and not blocker:
                     backup_state_file(store.path, label='pre_auto_gap')

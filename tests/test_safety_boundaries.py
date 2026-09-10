@@ -1,10 +1,14 @@
 from dataclasses import replace
+import functools
 import json
 
 import pytest
 
 from bot.config import validate_config
 from bot.gap_recovery import operational_truth_error
+
+# 生产调用方必须显式传入;测试统一用锁定参数(5 位精度、5% naked stop)。
+operational_truth_error = functools.partial(operational_truth_error, sz_decimals=5, stop_fraction=.05)
 from bot.live_safety import status_detail
 from bot.market_data import _closed_candles
 from bot.state_engine import _position_invariant_errors, run_once
@@ -187,3 +191,23 @@ def test_cli_failure_is_nonzero_and_visible_on_stdout(monkeypatch,capsys):
     monkeypatch.setattr(se,'run_once',failed)
     assert se.main()==2
     assert 'protection not confirmed' in capsys.readouterr().out
+
+
+def test_network_disabled_even_if_transport_double_is_missing():
+    import socket
+    with pytest.raises(RuntimeError, match='NETWORK ACCESS FORBIDDEN'):
+        socket.create_connection(('example.invalid', 443))
+
+
+def test_legacy_long_refill_is_forbidden_on_mainnet():
+    import bot.state_engine as se
+    from exchange.hl_account import AccountSnapshot
+    from strategy.models import NAKED_LONG, StrategyParams, StrategyState
+    state = se.BotState.fresh()
+    state.strategy = StrategyState(state=NAKED_LONG, naked_entry=100.0)
+    snapshot = AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0)
+    cfg = {'execution': {'execution_target': 'mainnet', 'production_lock': True},
+           'strategy': {'variant': 'unhedge_2x'}, 'risk': {'reconcile_overlay': True}}
+    with pytest.raises(RuntimeError, match='research-only'):
+        se._maintain_naked_overlay(state, snapshot, cfg, None, StrategyParams(),
+                                   live=False, price=100.0)

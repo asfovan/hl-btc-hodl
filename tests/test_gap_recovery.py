@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import functools
+
 from bot.gap_recovery import assess_hold_history, operational_truth_error
+
+# 生产调用方必须显式传入;测试统一用锁定参数(5 位精度、5% naked stop)。
+operational_truth_error = functools.partial(operational_truth_error, sz_decimals=5, stop_fraction=.05)
 from bot.market_data import MarketSignal
 from bot.state_store import BotState
 from exchange.hl_account import AccountSnapshot

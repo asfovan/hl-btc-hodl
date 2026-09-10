@@ -743,6 +743,9 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
     risk = cfg.get("risk", {}) or {}
     if _variant(cfg) != VARIANT_UNHEDGE_2X or not risk.get("reconcile_overlay", False):
         return []
+    execution = cfg.get("execution") or {}
+    if execution.get("execution_target") == "mainnet" and execution.get("production_lock") is True:
+        raise RuntimeError("legacy LONG refill is research-only; forbidden on production mainnet")
     if state.strategy.state != NAKED_LONG or snapshot.perp_short_qty > 1e-8:
         return []
     desired = snapshot.spot_btc
@@ -902,11 +905,14 @@ def _run_legacy(
                     if invariant_errors:
                         gap_auto_refusal = "position_invariant_failed:" + ",".join(invariant_errors)
                     else:
+                        from bot.live_safety import size_decimals
                         gap_auto_refusal = operational_truth_error(
                             state,
                             btc=truth_btc,
                             eth=truth_eth,
                             open_orders=truth_orders,
+                            sz_decimals=size_decimals(info),
+                            stop_fraction=params.naked_stop_frac,
                         ) or ""
                     if not gap_auto_refusal:
                         old_last_bar_ms = state.last_bar_ms

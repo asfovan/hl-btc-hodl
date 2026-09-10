@@ -86,18 +86,19 @@ def _resync_locked(config_path: str, *, apply: bool, confirmed: bool) -> dict[st
     )
     if invariant_errors:
         raise RuntimeError(f"exchange truth is not canonical {variant}:" + ",".join(invariant_errors))
+    params = _strategy_params(config)
     truth_error = operational_truth_error(
         state,
         btc=snapshot,
         eth=eth_snapshot,
         open_orders=open_orders or [],
         sz_decimals=size_decimals(info),
+        stop_fraction=params.naked_stop_frac,
     )
     if truth_error:
         raise RuntimeError(f"exchange truth blocks cursor recovery:{truth_error}")
 
     skipped = [signal for signal in signals if signal.bar_open_ms > state.last_bar_ms]
-    params = _strategy_params(config)
     assessment = assess_hold_history(
         state,
         skipped,

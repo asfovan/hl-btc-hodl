@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import math
 import tempfile
 import os
@@ -113,7 +112,8 @@ def operational_truth_error(
     btc: AccountSnapshot,
     eth: AccountSnapshot,
     open_orders: Iterable[dict[str, Any]],
-    sz_decimals: int = 5,
+    sz_decimals: int,
+    stop_fraction: float,
 ) -> str | None:
     """Return the first production-truth blocker for cursor-only GAP recovery."""
     if str(btc.account_mode or "") != "unified":
@@ -164,7 +164,7 @@ def operational_truth_error(
 
     stop = btc.long_stops[0]
     try:
-        expected_px = stop_price(state.strategy.naked_entry, decimals=sz_decimals)
+        expected_px = stop_price(state.strategy.naked_entry, stop_fraction, decimals=sz_decimals)
         expected_qty = floor_size(btc.perp_long_qty, sz_decimals)
     except (ValueError, ArithmeticError):
         return 'invalid_naked_entry'
@@ -202,9 +202,18 @@ def backup_state_file(path: str | Path, *, label: str) -> Path:
     state_path = Path(path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fd, name = tempfile.mkstemp(dir=state_path.parent, prefix=f'{state_path.name}.{label}_{stamp}_', suffix='.bak')
-    os.close(fd)
     backup = Path(name)
-    shutil.copy2(state_path, backup)
-    with backup.open('rb') as handle:
-        os.fsync(handle.fileno())
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(state_path.read_bytes())
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        backup.unlink(missing_ok=True)
+        raise
+    dir_fd = os.open(state_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
     return backup
