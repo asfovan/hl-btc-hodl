@@ -396,7 +396,7 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
         r.flags.append(f"🚨 liq buffer thin: price {r.liq_distance*100:.1f}% above liq {r.liq_px:.1f}")
     if (is_naked and variant == VARIANT_UNHEDGE_2X
             and r.real_long_btc > _TOL_BTC and not r.has_stop_anchor):
-        r.flags.append("⚠️ no resting naked_stop anchor for the live long (engine will re-arm next tick)")
+        r.flags.append("⚠️ no resting naked_stop anchor for the live long (requires verified anchors/truth; manual reconciliation may be needed)")
     if is_naked and variant == VARIANT_UNHEDGE_2X and r.real_long_btc > _TOL_BTC:
         stops = list(snapshot.long_stops)
         if len(stops) != 1:
@@ -406,8 +406,16 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
             live_oid = int(stop.get("oid") or 0)
             live_qty = _f(stop.get("sz"))
             live_trigger = _f(stop.get("trigger_px"))
-            qty_tol = max(1e-8, r.real_long_btc * 0.01)
-            trigger_tol = max(1.0, stop_trigger * 0.002)
+            qty_tol = 1e-9
+            trigger_tol = 0.
+            from bot.live_safety import size_decimals, stop_price
+            try:
+                stop_trigger = stop_price(state.strategy.naked_entry, params.naked_stop_frac, size_decimals(info))
+            except Exception as exc:
+                r.flags.append(f'🚨 stop anchor/rules unavailable:{exc}')
+                stop_trigger = 0.
+            if not (stop.get('market') is True and stop.get('reduce_only') is True and stop.get('is_buy') is False):
+                r.flags.append('🚨 LONG protection is not a confirmed reduce-only stop-market')
             if not state.long_stop_oid or live_oid != int(state.long_stop_oid):
                 r.flags.append(
                     f"🚨 long SL oid mismatch:local={state.long_stop_oid or 0}/live={live_oid}"
@@ -422,6 +430,8 @@ def reconcile(config: dict[str, Any], *, client: Any = None, account: Any = None
                 )
     elif snapshot.long_stops:
         r.flags.append(f"🚨 unexpected BTC long SL orders:{len(snapshot.long_stops)}")
+    if state.pending_transition or state.pending_stop or state.stop_exit:
+        r.flags.append('🚨 unresolved execution/stop journal; reconciliation required')
     if not r.flags:
         r.flags.append("✅ reconciled (state / real spot / perp / liq buffer all consistent)")
     return r

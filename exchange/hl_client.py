@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import math
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
@@ -65,6 +66,15 @@ def _unwrap_order_response(resp: Any) -> dict[str, Any]:
         raise HlOrderError(str(st["error"]))
     if "filled" in st:
         f = st["filled"]
+        for key in ('totalSz', 'avgPx'):
+            try:
+                value = float(f[key])
+            except (KeyError, ValueError, TypeError):
+                raise HlOrderError(f'invalid fill field {key}') from None
+            if isinstance(f[key], bool) or not math.isfinite(value) or value <= 0:
+                raise HlOrderError(f'invalid fill field {key}')
+        if type(f.get('oid')) is not int or f['oid'] <= 0:
+            raise HlOrderError('invalid fill order id')
         return {
             "orderId": f.get("oid"),
             "executedQty": f.get("totalSz"),
@@ -195,11 +205,12 @@ class HyperliquidHodlClient:
             mode = ROUND_UP if is_buy else ROUND_DOWN
         return float((Decimal(str(price)) / tick).to_integral_value(rounding=mode) * tick)
 
-    def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01) -> dict[str, Any]:
+    def market_open(self, symbol: str, is_buy: bool, sz: float, slippage: float = 0.01, cloid: Any = None) -> dict[str, Any]:
         if sz <= 0.0:
             raise ValueError("sz must be positive")
         sz = self._round_size(symbol, sz)
-        resp = self.exchange.market_open(symbol, bool(is_buy), sz, None, float(slippage))
+        kwargs = {'cloid': _coerce_cloid(cloid)} if cloid is not None else {}
+        resp = self.exchange.market_open(symbol, bool(is_buy), sz, None, float(slippage), **kwargs)
         out = _unwrap_order_response(resp)
         if out["resting"] or out["executedQty"] is None or _as_float(out["executedQty"]) <= 0.0:
             raise HlOrderError(f"market_open did not fill: {resp!r}")
@@ -211,10 +222,11 @@ class HyperliquidHodlClient:
             raise HlOrderError(f"update_leverage failed: {resp!r}")
         return resp
 
-    def market_close(self, symbol: str, sz: float | None = None, slippage: float = 0.01) -> dict[str, Any]:
+    def market_close(self, symbol: str, sz: float | None = None, slippage: float = 0.01, cloid: Any = None) -> dict[str, Any]:
         if sz is not None and sz <= 0.0:
             raise ValueError("sz must be positive")
-        resp = self.exchange.market_close(symbol, None if sz is None else self._round_size(symbol, sz), None, float(slippage))
+        kwargs = {'cloid': _coerce_cloid(cloid)} if cloid is not None else {}
+        resp = self.exchange.market_close(symbol, None if sz is None else self._round_size(symbol, sz), None, float(slippage), **kwargs)
         out = _unwrap_order_response(resp)
         if out["resting"] or out["executedQty"] is None or _as_float(out["executedQty"]) <= 0.0:
             raise HlOrderError(f"market_close did not fill: {resp!r}")
@@ -313,13 +325,15 @@ class HyperliquidHodlClient:
         symbol: str = "UBTC/USDC",
         qty_btc_est: float = 0.0,
         slippage: float = 0.01,
+        cloid: Any = None,
     ) -> dict[str, Any]:
         """Buy UBTC spot by base quantity through an aggressive IOC order."""
         if qty_btc_est <= 0.0:
             raise ValueError("qty_btc_est must be positive")
         coin = self._resolve_spot_coin(symbol)
         qty_btc_est = self._round_size(coin, qty_btc_est)
-        resp = self.exchange.market_open(coin, True, qty_btc_est, None, float(slippage))
+        kwargs = {'cloid': _coerce_cloid(cloid)} if cloid is not None else {}
+        resp = self.exchange.market_open(coin, True, qty_btc_est, None, float(slippage), **kwargs)
         out = _unwrap_order_response(resp)
         filled = _as_float(out.get("executedQty"))
         if out["resting"] or filled <= 0.0:

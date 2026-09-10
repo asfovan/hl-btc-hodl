@@ -124,30 +124,19 @@ def test_manual_close_above_trigger_skips(tmp_path) -> None:
 
 # --- the completion path: delegates to run_once, opens the short, persists -------
 
-def test_split_at_trigger_completes_hedge(tmp_path) -> None:
-    # Long vanished and price (95) is at the trigger: a genuine intrabar naked_stop
-    # fill -> watcher delegates to run_once which opens the full short hedge + saves.
-    cfg = _config(tmp_path, execution_target="mainnet")
-    _seed_naked_state(cfg, long_stop_trigger=95.0)
-    config = _runtime(cfg)
-    store = StateStore(tmp_path / "state.json")
-    account = MutableAccount(
-        AccountSnapshot(spot_btc=1.0, perp_long_qty=0.0, perp_short_qty=0.0),
-        order_status={"status": "filled"},
-    )
-    client = MutableClient(account, open_prices=[94.5])
-
-    res = watch_split_once(config, client, account, object(), store,
-                           live=True, now_ms=2000, signal=_signal(95.0))
-
+def test_split_at_trigger_completes_hedge(tmp_path, monkeypatch) -> None:
+    from tests.live_harness import Harness
+    h = Harness(tmp_path, monkeypatch)
+    h.protect()
+    h.stop_fill(.01)
+    config = dict(h.config, __config_path__=str(h.config_path))
+    res = watch_split_once(config, h.client, h.account, h.info, h.store,
+                           live=True, now_ms=h.now, signal=h.signal())
     assert res["status"] == "completed"
     assert res["reason"] == "split_hedge_completed"
-    # delegated run_once placed the short hedge (a sell open, is_buy False).
     assert "naked_stop_split" in res["report"]
-    assert "市价卖" in res["report"]
-    # state persisted to HEDGED by run_once.
-    reloaded = store.load()
-    assert reloaded.strategy.state == "HEDGED"
+    assert h.store.load().strategy.state == "HEDGED"
+    assert h.net < 0 and abs(abs(h.net) - h.spot) < 1e-5
 
 
 def test_no_local_state_skips(tmp_path) -> None:

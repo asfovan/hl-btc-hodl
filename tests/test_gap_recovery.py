@@ -122,7 +122,8 @@ def test_operational_truth_requires_matching_naked_stop() -> None:
     state.long_stop_oid = 999
     state.long_stop_qty = 1.0
     state.long_stop_trigger = 95.0
-    stop = {"oid": 999, "sz": 1.0, "trigger_px": 95.0}
+    stop = {"oid": 999, "sz": 1.0, "trigger_px": 95.0,
+            'market': True, 'reduce_only': True, 'is_buy': False}
     btc = AccountSnapshot(
         symbol="BTC",
         spot_btc=1.0,

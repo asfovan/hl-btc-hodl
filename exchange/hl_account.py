@@ -2,6 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+import math
+
+
+def finite(value: Any, name: str, *, positive=False, nonnegative=False) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f'invalid account field {name}')
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f'missing/invalid account field {name}') from None
+    if not math.isfinite(number) or (positive and number <= 0) or (nonnegative and number < 0):
+        raise ValueError(f'invalid account field {name}')
+    return number
 
 
 def _f(value: Any, default: float = 0.0) -> float:
@@ -77,25 +90,58 @@ class HyperliquidAccountMonitor:
             rows = self.info.user_fills(self.address)
         else:
             rows = []
-        return list(rows or []) if isinstance(rows, list) else []
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            raise ValueError('invalid fills response')
+        return rows
 
     def open_orders(self) -> list[dict[str, Any]]:
         if hasattr(self.info, "frontend_open_orders"):
-            return list(self.info.frontend_open_orders(self.address) or [])
-        return []
+            rows = self.info.frontend_open_orders(self.address)
+            if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+                raise ValueError('invalid open orders response')
+            return rows
+        raise RuntimeError('open order reader unavailable')
 
-    def order_status(self, oid: int) -> dict[str, Any]:
+    def order_status(self, oid: int | str) -> dict[str, Any]:
         """Best-effort query for one historical/open order status."""
-        for name in ("query_order_by_oid", "order_status"):
+        names = ('query_order_by_cloid',) if isinstance(oid, str) and oid.startswith('0x') else ('query_order_by_oid', 'order_status')
+        for name in names:
             fn = getattr(self.info, name, None)
             if fn is None:
                 continue
-            try:
-                row = fn(self.address, int(oid))
-            except TypeError:
-                row = fn(int(oid))
-            return row if isinstance(row, dict) else {"raw": row}
-        return {}
+            if name == 'query_order_by_cloid':
+                from hyperliquid.utils.types import Cloid
+                row = fn(self.address, Cloid.from_str(oid))
+            else:
+                row = fn(self.address, oid)
+            if not isinstance(row, dict) or row.get('status') not in {'order', 'unknownOid'}:
+                raise ValueError('invalid order status')
+            return row
+        raise RuntimeError('order status reader unavailable')
+
+    def fills_for_order(self, oid: int, start_ms: int, end_ms: int, *, symbol='BTC') -> list[dict]:
+        found = {}
+        cursor = max(0, start_ms - 3600000)
+        for _ in range(10):
+            rows = self.user_fills(start_time=cursor, end_time=end_ms)
+            for row in rows:
+                if str(row.get('oid')) != str(oid) or row.get('coin') != symbol:
+                    continue
+                px = finite(row.get('px'), 'fill.px', positive=True)
+                sz = finite(row.get('sz'), 'fill.sz', positive=True)
+                ts = int(finite(row.get('time'), 'fill.time', positive=True))
+                if ts > end_ms or row.get('side') not in {'A', 'B'}:
+                    raise ValueError('invalid fill side/time')
+                key = str(row.get('tid') or (oid, ts, px, sz, row.get('hash')))
+                found[key] = dict(key=key, px=px, sz=sz, ts=ts, side=row['side'],
+                                  fee=finite(row.get('fee'), 'fill.fee'), fee_token=row.get('feeToken'))
+            if len(rows) < 2000:
+                return list(found.values())
+            tail = max(int(row['time']) for row in rows)
+            if tail <= cursor:
+                raise RuntimeError('fills pagination stalled/truncated')
+            cursor = tail
+        raise RuntimeError('fills pagination limit reached')
 
     def open_sl_triggers(self, symbol: str, orders: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], ...]:
         rows = orders if orders is not None else self.open_orders()
@@ -107,18 +153,20 @@ class HyperliquidAccountMonitor:
             tpsl = str(order.get("tpsl") or order.get("tpslType") or "").lower()
             is_stop = tpsl == "sl" or "stop" in order_type.lower()
             is_trigger = bool(order.get("isTrigger")) or bool(order.get("triggerPx")) or is_stop
-            reduce_only = bool(order.get("reduceOnly"))
+            reduce_only = order.get("reduceOnly") is True
             is_buy = str(order.get("side")) == "B"
-            if not (is_trigger and is_stop and reduce_only and not is_buy):
+            if not (is_trigger and is_stop and reduce_only and order.get('side') == 'A'):
                 continue
             out.append(
                 {
                     "oid": order.get("oid"),
-                    "trigger_px": _f(order.get("triggerPx")) or _f(order.get("limitPx")),
-                    "sz": _f(order.get("sz") or order.get("origSz")),
+                    "trigger_px": finite(order.get('triggerPx'), 'stop.trigger', positive=True),
+                    "sz": finite(order.get('sz'), 'stop.size', positive=True),
                     "is_buy": is_buy,
                     "reduce_only": reduce_only,
                     "order_type": order_type,
+                    "market": order_type.lower() == 'stop market',
+                    "cloid": order.get('cloid'),
                     "tpsl": tpsl or None,
                 }
             )
@@ -126,6 +174,8 @@ class HyperliquidAccountMonitor:
 
     def spot_balances(self, spot_state: dict[str, Any] | None = None, *, spot_token: str = "UBTC") -> dict[str, float]:
         state = spot_state if spot_state is not None else self.spot_state()
+        if not isinstance(state, dict) or not isinstance(state.get('balances'), list):
+            raise ValueError('missing spot balances')
         out = {
             "spot_btc": 0.0,
             "spot_usdc_total": 0.0,
@@ -136,8 +186,12 @@ class HyperliquidAccountMonitor:
         }
         for bal in state.get("balances", []) or []:
             coin = str(bal.get("coin"))
-            total = _f(bal.get("total"))
-            hold = _f(bal.get("hold"))
+            total = finite(bal.get('total'), 'spot.total')
+            hold = finite(bal.get('hold'), 'spot.hold', nonnegative=True)
+            if coin == spot_token and total < 0:
+                raise ValueError('negative UBTC balance')
+            if hold > max(0., total) + 1e-8:
+                raise ValueError('spot hold exceeds total')
             if coin == spot_token:
                 out["spot_btc"] = total
             elif coin == "USDC":
@@ -153,11 +207,13 @@ class HyperliquidAccountMonitor:
             except (TypeError, ValueError):
                 continue
             if token == 0:  # native USDC token
-                out["spot_usdc_available_after_maintenance"] = max(0.0, _f(row[1]))
+                out["spot_usdc_available_after_maintenance"] = max(0.0, finite(row[1], 'maintenance available'))
         return out
 
     def perp_positions(self, user_state: dict[str, Any] | None = None, *, symbol: str = "BTC") -> dict[str, float]:
         state = user_state if user_state is not None else self.user_state()
+        if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
+            raise ValueError('missing assetPositions; unknown is not flat')
         out = {
             "perp_long_qty": 0.0,
             "perp_long_entry": 0.0,
@@ -169,11 +225,11 @@ class HyperliquidAccountMonitor:
             pos = ap.get("position") or {}
             if str(pos.get("coin")) != str(symbol):
                 continue
-            szi = _f(pos.get("szi"))
+            szi = finite(pos.get('szi'), 'position.size')
             if szi == 0.0:
                 continue
-            entry = _f(pos.get("entryPx"))
-            out["perp_upl"] += _f(pos.get("unrealizedPnl"))
+            entry = finite(pos.get('entryPx'), 'position.entry', positive=True)
+            out["perp_upl"] += finite(pos.get('unrealizedPnl'), 'position.upl')
             if szi > 0:
                 out["perp_long_qty"] += abs(szi)
                 out["perp_long_entry"] = entry
@@ -184,7 +240,7 @@ class HyperliquidAccountMonitor:
 
     def equity_usd(self, user_state: dict[str, Any], spot_balances: dict[str, float]) -> float:
         margin = user_state.get("marginSummary") or {}
-        perp_equity = _f(margin.get("accountValue"))
+        perp_equity = finite(margin.get('accountValue'), 'accountValue')
         return perp_equity + spot_balances.get("spot_usdc_free", 0.0)
 
     @staticmethod

@@ -17,6 +17,7 @@ from typing import Any
 from bot.config import load_config
 from bot.gap_recovery import assess_hold_history, backup_state_file, operational_truth_error
 from bot.market_data import load_market_signals
+from bot.live_safety import size_decimals
 from bot.state_engine import (
     ROOT,
     _base_interval_ms,
@@ -33,7 +34,7 @@ def _json_default(value: Any) -> str:
     return str(value)
 
 
-def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
+def _resync_locked(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     config = load_config(config_path)
     variant = _variant(config)
     if apply and not confirmed:
@@ -74,6 +75,10 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
         raise RuntimeError(f"local FSM state missing:{state_path}")
     store = StateStore(state_path)
     state = store.load()
+    if state.effective_ms > now_ms:
+        raise RuntimeError('future fill timestamp')
+    if state.last_bar_ms > latest.bar_open_ms:
+        raise RuntimeError('future cursor; resync cannot move backward')
     invariant_errors = _position_invariant_errors(
         state.strategy.state,
         snapshot,
@@ -86,6 +91,7 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
         btc=snapshot,
         eth=eth_snapshot,
         open_orders=open_orders or [],
+        sz_decimals=size_decimals(info),
     )
     if truth_error:
         raise RuntimeError(f"exchange truth blocks cursor recovery:{truth_error}")
@@ -127,6 +133,14 @@ def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
     result["backup"] = str(backup)
     result["updated_at"] = state.updated_at
     return result
+
+
+def resync(config_path: str, *, apply: bool, confirmed: bool) -> dict[str, Any]:
+    from contextlib import nullcontext
+    cfg = load_config(config_path)
+    store = StateStore(cfg['execution'].get('state_path', str(ROOT / 'data' / 'fsm_state.json')))
+    with store.lock() if apply else nullcontext():
+        return _resync_locked(config_path, apply=apply, confirmed=confirmed)
 
 
 def main() -> int:

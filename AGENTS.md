@@ -18,6 +18,7 @@
 - 信号计算使用 UTC 1D 日线；UI、Telegram 和人工阅读时间显示使用 HKT/UTC+8。不得把显示时区反向写入信号日界。
 - 锁定参数：`base=15m`、`EMA=UTC 1d/21`、`TP=4%`、`SL=3%`、`naked_stop=5%`。
 - committed mainnet 配置必须保留 `execution.production_lock: true`；该锁会拒绝以上任何漂移。
+  公开实盘入口必须同时启用此锁；研究配置只能预览。ETH 生产执行入口直接拒绝交易。
 
 如果代码、配置、文档或运行真仓与上述任一条冲突，立即停止下单并按故障处理；不能用“历史兼容”覆盖 P0。
 
@@ -58,6 +59,11 @@ BTC LONG=0、SHORT≈UBTC；ETH 必须 flat 且 ETH 挂单为 0；BTC 挂单必�
 - production lock 下，下单后必须重读交易所真仓并满足目标状态才可提交 FSM；部分成交只补真实缺口，最终不满足即失败。
 - HEDGE/split 的 `hedge_entry/hedge_low` 只认确认快照中的真实 SHORT 平均开仓价；UNHEDGE 的 `naked_entry` 只认平 SHORT 成交的加权均价。
 - production lock 下缺失或非法成交价必须失败且不保存 FSM；report-only 只可用当前市价展示预估。
+  此处“不保存 FSM”指不得提交未知的状态转移；待定订单、已确认成交、保护故障和原退出来源必须耐久保存。
+- 市场单及新止损在 POST 前保存稳定 cloid 和提交标志。已尝试提交但查单未知时，禁止自动重发（同 ID 也不重发）；需人工对账。
+- 多腿转换按“确认平净旧腿 → 按真实可用额买现货 → 补齐目标腿 → 确认保护”推进；每笔成交先落盘再查仓，现货订单归属同时保存。
+- SL 部分成交保持原来源并保护真实残仓，禁止补回 LONG；仅 LONG=0、来源止损全部明确 filled 且成交数量完整对账后才允许 split 补空。
+- 新止损须为唯一、精确量化触发价、全量覆盖的止损市价单，独立查询确认后才撤旧保护。缺失锚点不等于“不需要止损”。
 - ETH Overlay 累计损益只认 bot-owned OID 的真实 `closedPnl - fee`；仓位变化缺少匹配 fill 或成交字段非法时等待，
   不得按当前价格猜测 TP/SL 归因。
 - 本地 FSM 与真仓冲突时 fail-closed；日报仅报告，不自动把异常仓位“解释”为合法状态。
@@ -65,7 +71,9 @@ BTC LONG=0、SHORT≈UBTC；ETH 必须 flat 且 ETH 挂单为 0；BTC 挂单必�
 
 ## 状态与遥测
 
-- `data/fsm_state.json` 使用 `schema_version: 2`，只保存 FSM、锚点、游标、split stop 和遥测字段；不能直接删除。
+- `data/fsm_state.json` 使用 `schema_version: 2`，保存 FSM、锚点、游标、split stop、耐久交易意图/成交归档和遥测字段；不能直接删除。
+- 直接 Python 入口和 resync 应用共用状态文件旁的 `.lock`；状态使用唯一临时文件、文件 fsync、原子替换及目录 fsync。
+- 缺失生产状态文件必须恢复经核实的原始锚点，不再以当前价格冷启动。存在待定交易时不可清空字段或回滚旧引擎绕过对账。
 - `data/nav_snapshots.jsonl` 与 `data/cashflows.jsonl` 是 append-only 遥测；写失败可 fail-open，但交易真值读取不可 fail-open。
 - 旧 v1 状态中的 `ledger` 只在加载时忽略；下一次安全保存自动写成 v2，仓位、USDC 和债务只认交易所 snapshot。
 - Dashboard 是展示层，不是真值源。状态验收以 HL 账户 snapshot + 本地 FSM 双重核对为准。
@@ -75,6 +83,7 @@ BTC LONG=0、SHORT≈UBTC；ETH 必须 flat 且 ETH 挂单为 0；BTC 挂单必�
 - 纯状态机：`strategy/state_machine.py`。
 - 执行计划：`bot/execution_plan.py`；生产调用必须显式传 `variant=unhedge_2x`。
 - live 编排：`bot/state_engine.py`。
+- 生产执行链：`bot/live_engine.py`、`bot/transition_journal.py`、`bot/live_safety.py`；`_run_legacy` 的历史执行分支仅保留供内部研究回归，不是公开实盘入口。
 - 账户/订单适配：`exchange/`。
 - 权威主文档：`docs/hl-btc-hodl-strategy.md`。不要再新增会竞争生产口径的策略说明文档。
 - 参数或策略族变更必须先在 `/home/asfos/projects/binance-backtest` 验证；不得在本仓直接把研究结论改成生产配置。
@@ -90,3 +99,8 @@ bash -n scripts/*.sh
 ```
 
 部署后先 report-only/日报验收，再恢复主引擎与 split watcher；ETH Overlay watcher 始终保持 paused。
+
+## 2026-09-10 本地修复边界
+
+本地 `execution_target: none`、ETH Overlay 关闭及原策略参数均未改变。本轮没有读取真实账户凭据进行交易验证、没有部署或修改调度；生产真实状态未经本轮查询。暂停态交接以策略主文档 §9 为准，历史“任务 active/账户持仓”记录不能充当当前核验结果。
+Unified 四周期窗 0/4 的保证金结构阻断仍然成立；代码测试通过不等于允许恢复实盘。

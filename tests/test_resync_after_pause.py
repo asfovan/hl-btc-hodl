@@ -15,7 +15,8 @@ class _Account:
             perp_long_qty=1.0,
             perp_long_entry=100.0,
             account_mode="unified",
-            long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+            long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0,
+                         'market': True, 'reduce_only': True, 'is_buy': False},),
         )
 
     def snapshot_many(self, **kwargs):
@@ -48,7 +49,8 @@ def test_resync_preserves_split_anchor_and_migrates_v1_to_v2(monkeypatch, tmp_pa
         ema=100.0,
         last_price=101.0,
     )
-    monkeypatch.setattr(resync_mod, "_build_runtime", lambda config, client, account: (object(), _Account(), object()))
+    from tests.test_hl_client import FakeInfo
+    monkeypatch.setattr(resync_mod, "_build_runtime", lambda config, client, account: (object(), _Account(), FakeInfo()))
     monkeypatch.setattr(resync_mod, "load_market_signals", lambda *args, **kwargs: [signal])
 
     dry = resync_mod.resync(str(cfg), apply=False, confirmed=False)

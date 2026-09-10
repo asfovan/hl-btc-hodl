@@ -135,6 +135,12 @@ def _position_invariant_errors(
 ) -> list[str]:
     """Return exchange-truth violations for one canonical FSM state."""
     errors: list[str] = []
+    for key in ('spot_btc', 'perp_long_qty', 'perp_short_qty', 'equity_usd'):
+        value = getattr(snapshot, key)
+        if isinstance(value, bool) or not math.isfinite(value) or (key != 'equity_usd' and value < 0):
+            errors.append(f'invalid_account_field:{key}')
+    if errors:
+        return errors
     if require_unified and str(snapshot.account_mode or "") != "unified":
         errors.append(f"account_mode_not_unified:{snapshot.account_mode or 'unknown'}")
     tol = max(min_btc, 1e-5, snapshot.spot_btc * 0.002)
@@ -217,13 +223,14 @@ def _status_text(row: Any) -> str:
 
 
 def _order_status_filled(row: Any) -> bool:
-    text = _status_text(row)
-    return "filled" in text or "triggered" in text
+    return (isinstance(row, dict) and row.get('status') == 'order'
+            and isinstance(row.get('order'), dict) and row['order'].get('status') == 'filled')
 
 
 def _order_status_canceled(row: Any) -> bool:
-    text = _status_text(row)
-    return "canceled" in text or "cancelled" in text or "rejected" in text or "not found" in text
+    return (isinstance(row, dict) and row.get('status') == 'order'
+            and isinstance(row.get('order'), dict)
+            and row['order'].get('status') in {'canceled', 'marginCanceled', 'reduceOnlyCanceled', 'rejected'})
 
 
 def _long_stop_filled(state: BotState, snapshot: AccountSnapshot, account: Any) -> bool:
@@ -605,15 +612,8 @@ def _execute_event(event, cfg: dict[str, Any], client: Any, *, live: bool, price
 
 
 def _long_stop_matches(stop: dict[str, Any], intent: OrderIntent) -> bool:
-    trigger_ok = abs(_f(stop.get("trigger_px")) - intent.trigger_px) <= max(
-        1.0,
-        intent.trigger_px * 0.002,
-    )
-    qty_ok = abs(_f(stop.get("sz")) - intent.qty_btc) <= max(
-        1e-8,
-        intent.qty_btc * 0.01,
-    )
-    return trigger_ok and qty_ok
+    from bot.live_safety import stop_matches, stop_price
+    return stop_matches(stop, stop_price(intent.trigger_px, 0), intent.qty_btc)
 
 
 def _verify_long_stop_truth(
@@ -653,6 +653,8 @@ def _maintain_long_stop(state: BotState, snapshot: AccountSnapshot, cfg: dict[st
                         account: Any | None = None) -> list[dict[str, Any]]:
     if _variant(cfg) != VARIANT_UNHEDGE_2X:
         return []
+    if state.strategy.state == NAKED_LONG and snapshot.perp_long_qty > 0 and not _positive_finite(state.strategy.naked_entry):
+        raise RuntimeError('missing valid naked_entry; preserve existing protection')
     intent = long_stop_intent(state.strategy, snapshot.perp_long_qty, params)
     existing = list(snapshot.long_stops)
     production_lock = bool((cfg.get("execution") or {}).get("production_lock", False))
@@ -760,7 +762,7 @@ def _maintain_naked_overlay(state: BotState, snapshot: AccountSnapshot, cfg: dic
     return audit
 
 
-def run_once(
+def _run_legacy(
     config_path: str = str(ROOT / "configs" / "config.yaml"),
     *,
     execute: bool = False,
@@ -776,6 +778,9 @@ def run_once(
     variant = _variant(cfg)
     params = _strategy_params(cfg)
     client, account, info = _build_runtime(cfg, client, account)
+    if live and production_lock:
+        from bot.live_engine import run
+        return run(cfg, client, account, info, signal=signal, now_ms=now_ms)
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     if signal is None:
         strat = cfg.get("strategy", {}) or {}
@@ -1240,13 +1245,32 @@ def run_once(
     })
 
 
+def run_once(config_path: str = str(ROOT / 'configs' / 'config.yaml'), *, execute=False,
+             client=None, account=None, signal=None, now_ms=None):
+    """All writable direct and scheduled entry points share a per-state lock."""
+    from contextlib import nullcontext
+    cfg = load_config(config_path)
+    ex = cfg['execution']
+    live = execute and ex.get('execution_target') == 'mainnet'
+    if live and ex.get('production_lock') is not True:
+        raise RuntimeError('mainnet execution requires production_lock=true; research is report-only')
+    store = StateStore(ex.get('state_path', str(ROOT / 'data' / 'fsm_state.json')))
+    with store.lock() if live else nullcontext():
+        return _run_legacy(config_path, execute=execute, client=client, account=account,
+                           signal=signal, now_ms=now_ms)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="hl-btc-hodl state engine")
     ap.add_argument("--config", default=str(ROOT / "configs" / "config.yaml"))
     ap.add_argument("--execute", action="store_true", help="place live orders only when execution_target=mainnet")
     args = ap.parse_args()
-    print(run_once(args.config, execute=args.execute))
-    return 0
+    try:
+        print(run_once(args.config, execute=args.execute))
+        return 0
+    except Exception as exc:
+        print(f'🚨 本轮失败：{type(exc).__name__}: {exc}', flush=True)
+        return 2
 
 
 if __name__ == "__main__":

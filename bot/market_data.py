@@ -44,6 +44,10 @@ def _closed_candles(info: Any, symbol: str, interval: str, limit: int, now_ms: i
         open_ms = int(_f(row.get("t")))
         close_ms = int(_f(row.get("T")))
         close = _f(row.get("c"))
+        if interval == '1d' and open_ms % step:
+            raise RuntimeError('1d candles are not UTC 00:00 aligned')
+        if open_ms % step or close_ms not in (open_ms + step - 1, open_ms + step):
+            raise RuntimeError(f'invalid {interval} candle timestamps')
         if close_ms <= now_ms and open_ms > 0 and close_ms >= open_ms and math.isfinite(close) and close > 0.0:
             closed.append(row)
     closed.sort(key=lambda r: int(_f(r.get("t"))))
@@ -57,7 +61,7 @@ def _closed_candles(info: Any, symbol: str, interval: str, limit: int, now_ms: i
             raise RuntimeError(f"non-contiguous {interval} candles:{gaps[-3:]}")
     if closed:
         last_close_ms = int(_f(closed[-1].get("T")))
-        if now_ms - last_close_ms > 2 * step:
+        if int(_f(closed[-1].get('t'))) != now_ms // step * step - step:
             raise RuntimeError(f"stale {interval} candles:last_close_ms={last_close_ms}")
         if interval == "1d" and any(int(_f(row.get("t"))) % 86_400_000 != 0 for row in closed):
             raise RuntimeError("1d candles are not UTC 00:00 aligned")

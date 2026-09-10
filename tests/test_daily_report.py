@@ -126,9 +126,13 @@ def test_reconciled_emits_positive_heartbeat(tmp_path) -> None:
         perp_upl=5.0,
         equity_usd=120.0,
         account_mode="unified",
-        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0},),
+        long_stops=({"oid": 999, "trigger_px": 95.0, "sz": 1.0,
+                     'market': True, 'reduce_only': True, 'is_buy': False},),
     )
-    r = reconcile(config, client=FakeClient(),
+    from tests.test_hl_client import FakeInfo
+    client = FakeClient()
+    client.exchange.info = FakeInfo()
+    r = reconcile(config, client=client,
                   account=FakeAccount(snap, _user_state(liq="60.0")),
                   signal=_signal(100.0))
     assert r.has_local is True

@@ -11,6 +11,8 @@ DEFAULT_CONFIG = ROOT / "configs" / "config.yaml"
 
 
 def _number(value: Any, name: str, *, low: float | None = None, high: float | None = None) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f'{name} must not be boolean')
     try:
         out = float(value)
     except (TypeError, ValueError) as exc:
@@ -76,8 +78,10 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         if value <= 0:
             raise ValueError(f"strategy.{key} must be > 0")
     if "leverage" in execution:
-        _number(execution.get("leverage"), "execution.leverage", low=1.0, high=50.0)
+        if not _number(execution.get("leverage"), "execution.leverage", low=1.0, high=50.0).is_integer():
+            raise ValueError('execution.leverage must be an integer')
     _number(risk.get("min_notional_usd", 0.0), "risk.min_notional_usd", low=0.0)
+    _number(risk.get('max_debt_ratio', 0.60), 'risk.max_debt_ratio', low=0.0, high=1.0)
     _number(risk.get("usdc_reserve_ratio", 0.0), "risk.usdc_reserve_ratio", low=0.0, high=1.0)
     overlay_account_ratio = _number(
         risk.get("max_overlay_entry_account_ratio", 0.70),
@@ -142,6 +146,9 @@ def validate_config(data: dict[str, Any]) -> dict[str, Any]:
         if gap_recovery.get("enabled", False) and int(max_hold_bars) > 8:
             raise ValueError("execution.gap_auto_recovery.max_hold_bars is production-limited to 8")
         locked = {
+            'execution.perp_symbol': (execution.get('perp_symbol', 'BTC'), 'BTC'),
+            'execution.spot_symbol': (execution.get('spot_symbol', 'UBTC/USDC'), 'UBTC/USDC'),
+            'strategy.symbol': (strategy.get('symbol', 'BTC'), 'BTC'),
             "strategy.variant": (variant, "unhedge_2x"),
             "strategy.base": (str(strategy.get("base") or ""), "15m"),
             "strategy.ema_timeframe": (str(strategy.get("ema_timeframe") or ""), "1d"),

@@ -971,6 +971,8 @@ def run_once(config_path: str = str(ROOT / "configs" / "config.yaml"), *, execut
         and str((config.get("execution") or {}).get("execution_target", "")).lower() == "mainnet"
     )
     injected_account = account or overlay_account or main_account
+    if live:
+        raise RuntimeError('ETH production execution is disabled; research is report-only')
     if client is None or injected_account is None:
         client, account, info = _build_overlay_runtime(config, live=live)
     else:

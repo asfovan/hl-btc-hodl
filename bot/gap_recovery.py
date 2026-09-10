@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import shutil
 import math
+import tempfile
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,25 +113,38 @@ def operational_truth_error(
     btc: AccountSnapshot,
     eth: AccountSnapshot,
     open_orders: Iterable[dict[str, Any]],
+    sz_decimals: int = 5,
 ) -> str | None:
     """Return the first production-truth blocker for cursor-only GAP recovery."""
     if str(btc.account_mode or "") != "unified":
         return f"account_mode_not_unified:{btc.account_mode or 'unknown'}"
+    if state.pending_transition or state.pending_stop or state.stop_exit:
+        return 'unresolved_execution_journal'
+    from bot.live_safety import stop_matches, stop_price, floor_size
+    for value in (btc.spot_btc, btc.perp_long_qty, btc.perp_short_qty, eth.perp_long_qty, eth.perp_short_qty):
+        if not math.isfinite(value) or value < 0:
+            return 'invalid_account_quantity'
+    if not math.isfinite(btc.equity_usd) or btc.spot_btc <= 0:
+        return 'invalid_account_equity_or_spot'
 
-    eth_tol = 1e-8
+    eth_tol = 0.
     if eth.perp_long_qty > eth_tol or eth.perp_short_qty > eth_tol:
         return (
             "eth_not_flat:"
             f"long={eth.perp_long_qty:.8f}:short={eth.perp_short_qty:.8f}"
         )
 
-    rows = [row for row in open_orders if isinstance(row, dict)]
+    rows = list(open_orders)
+    if any(not isinstance(row, dict) or row.get('coin') not in {'BTC', 'ETH'} for row in rows):
+        return 'invalid_or_other_asset_order'
     btc_orders = [row for row in rows if str(row.get("coin") or "") == "BTC"]
     eth_orders = [row for row in rows if str(row.get("coin") or "") == "ETH"]
     if eth_orders:
         return f"unexpected_eth_orders:{len(eth_orders)}"
 
     if state.strategy.state == HEDGED:
+        if not _positive_float(state.strategy.hedge_entry) or not _positive_float(state.strategy.hedge_low):
+            return 'invalid_hedge_anchors'
         if state.long_stop_oid or state.long_stop_qty > 0.0 or state.long_stop_trigger > 0.0:
             return "hedged_local_stop_present"
         if btc_orders:
@@ -148,6 +163,13 @@ def operational_truth_error(
         return f"unexpected_btc_long_stops:{len(btc.long_stops)}"
 
     stop = btc.long_stops[0]
+    try:
+        expected_px = stop_price(state.strategy.naked_entry, decimals=sz_decimals)
+        expected_qty = floor_size(btc.perp_long_qty, sz_decimals)
+    except (ValueError, ArithmeticError):
+        return 'invalid_naked_entry'
+    if not stop_matches(stop, expected_px, expected_qty) or expected_qty <= 0:
+        return 'noncanonical_stop_market_price_or_coverage'
     try:
         stop_oid = int(stop.get("oid") or 0)
     except (TypeError, ValueError):
@@ -179,6 +201,10 @@ def operational_truth_error(
 def backup_state_file(path: str | Path, *, label: str) -> Path:
     state_path = Path(path)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup = state_path.with_name(f"{state_path.name}.{label}_{stamp}.bak")
+    fd, name = tempfile.mkstemp(dir=state_path.parent, prefix=f'{state_path.name}.{label}_{stamp}_', suffix='.bak')
+    os.close(fd)
+    backup = Path(name)
     shutil.copy2(state_path, backup)
+    with backup.open('rb') as handle:
+        os.fsync(handle.fileno())
     return backup

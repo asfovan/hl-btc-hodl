@@ -124,6 +124,16 @@ def watch_split_once(
     snapshot = account.snapshot(symbol=symbol, spot_token="UBTC")
     tol_btc = 1e-8
 
+    if (0 < snapshot.perp_long_qty < state.long_stop_qty - tol_btc or state.stop_exit):
+        # Delegate partial-fill attribution/protection too. The production engine
+        # still forbids SHORT until LONG=0 and every source is confirmed filled.
+        report = run_once(store_config_path(config), execute=True, client=client,
+                          account=account, signal=signal, now_ms=now_ms)
+        if store.load().strategy.state != HEDGED:
+            return _result('error', 'partial_stop_recovery_not_completed', report=report)
+        return _result('completed', 'split_hedge_completed', trigger_px=state.long_stop_trigger,
+                       proxy_px=state.last_price, report=report)
+
     if not split_fired(
         state.strategy,
         snapshot.perp_long_qty,
